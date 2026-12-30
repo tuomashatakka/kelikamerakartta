@@ -14,8 +14,11 @@ Suomen liikennekamerat (Fintraffic Kelikamerat) ja peltipoliisit 3D-kartalla (**
   - Long-press anywhere on the map (or right-click on desktop) to scan all cameras within 15 km.
   - Native-feeling draggable bottom sheet on mobile with a touch-swipeable live photo carousel.
   - Fullscreen lightbox with pinch-to-zoom, double-tap zoom, pan, swipe left/right between camera views, and swipe-down to dismiss.
-- **Live Fintraffic & OSM Data:**
-  - Live `weathercam.digitraffic.fi` camera images overlaid on the 3D map, inline preset cycling, automatic 5-minute refresh, and embedded snapshot for instant startup.
+- **Persistent Photo Archive & Timestamps:**
+  - Every camera photo viewed is stored permanently in IndexedDB (`Blob` + exact capture timestamp) across browser sessions — even after Digitraffic expires images after 24 hours.
+  - Real capture timestamps (`measuredTime` / `Last-Modified`) displayed on every photo: map cards, tooltips, camera sheet carousel, history filmstrip, speed-cam preview, and fullscreen lightbox.
+  - Touch-scrollable **Saved History** filmstrip in the camera sheet & History mode in the fullscreen lightbox to scrub through all previously stored snapshots.
+  - Smart rate-limit protection: skips network downloads whenever IndexedDB already holds the latest `measuredTime`, defers map card fetches until panning settles, lazy-loads carousel angles, caps concurrent fetches, and backs off cleanly on HTTP 429 while serving saved photos.
 
 ## Files
 

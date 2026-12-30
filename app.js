@@ -1,6 +1,6 @@
 /* ============================================================================
  * Kelikamerakartta — Minimal, Touch-First 3D Finland Traffic & Speed Cameras
- * MapLibre GL + deck.gl WebGL + Live Fintraffic Picture Overlays
+ * MapLibre GL + deck.gl WebGL + Persistent IndexedDB Live Photo Archive
  * ============================================================================ */
 
 (() => {
@@ -46,9 +46,416 @@
     selectedTrafficId: null,
     stationCache: {},
     presetIndexById: {},
+    presetMeasuredTime: new Map(), // presetId -> latest measuredTime epoch ms from Digitraffic
     picCacheTs: Date.now(),
     lastPointerType: isCoarseDefault ? 'touch' : 'mouse'
   };
+
+  // Seed fallback measured times from embedded bundle station timestamps
+  for (const c of BUNDLE.traffic) {
+    const t = c.u ? Date.parse(c.u) : NaN;
+    if (Number.isFinite(t) && c.p) {
+      for (const pid of c.p) {
+        if (!state.presetMeasuredTime.has(pid)) state.presetMeasuredTime.set(pid, t);
+      }
+    }
+  }
+
+  // ==========================================================================
+  // 0. Timestamp Formatters & Persistent IndexedDB Photo Archive (PhotoStore)
+  //    Stores every fetched camera photo Blob + exact takenAt timestamp across
+  //    browser sessions, deduplicated by (presetId, takenAt).
+  // ==========================================================================
+  function pad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function isSameLocalDay(a, b) {
+    return a.getFullYear() === b.getFullYear() &&
+      a.getMonth() === b.getMonth() &&
+      a.getDate() === b.getDate();
+  }
+
+  function formatCompactTime(ms) {
+    if (!Number.isFinite(ms)) return '';
+    const d = new Date(ms);
+    const now = new Date();
+    const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    if (isSameLocalDay(d, now)) return hm;
+    return `${d.getDate()}.${d.getMonth() + 1}. ${hm}`;
+  }
+
+  function formatFullTime(ms, includeSeconds = false) {
+    if (!Number.isFinite(ms)) return 'Timestamp unavailable';
+    const d = new Date(ms);
+    const now = new Date();
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const hms = `${pad2(d.getHours())}:${pad2(d.getMinutes())}${includeSeconds ? ':' + pad2(d.getSeconds()) : ''}`;
+    if (isSameLocalDay(d, now)) return `Today ${hms}`;
+    if (isSameLocalDay(d, yesterday)) return `Yesterday ${hms}`;
+    return `${d.getDate()}.${d.getMonth() + 1}.${d.getFullYear()} ${hms}`;
+  }
+
+  function formatRelativeTime(ms) {
+    if (!Number.isFinite(ms)) return '';
+    const diffSec = Math.max(0, Math.round((Date.now() - ms) / 1000));
+    if (diffSec < 60) return 'just now';
+    const mins = Math.round(diffSec / 60);
+    if (mins < 60) return `${mins}m ago`;
+    const hrs = Math.round(mins / 60);
+    if (hrs < 48) return `${hrs}h ago`;
+    const days = Math.round(hrs / 24);
+    return `${days}d ago`;
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return '0 B';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  const photoStore = (() => {
+    const DB_NAME = 'kelikamerakartta_photos_v1';
+    const DB_VERSION = 1;
+    let db = null;
+    const metaByPreset = new Map(); // presetId -> Array<{ key, presetId, stationId, takenAt, savedAt, size }> desc
+    const memoryBlobs = new Map();  // fallback if IndexedDB unavailable
+    const objectUrls = new Map();   // key -> blob: object URL
+    const inFlight = new Map();     // presetId -> Promise
+    const fetchQueue = [];          // paced queue: max 2 concurrent image fetches
+    let activeFetches = 0;
+    const MAX_CONCURRENT = 2;
+    let rateLimitedUntil = 0;
+    let rateLimitNotifiedAt = 0;
+    let totalCount = 0;
+    let totalBytes = 0;
+    const listeners = new Set();
+
+    function enqueueFetch(taskFn, isStillRelevant) {
+      return new Promise((resolve) => {
+        fetchQueue.push({ taskFn, isStillRelevant, resolve });
+        pumpQueue();
+      });
+    }
+
+    function pumpQueue() {
+      while (activeFetches < MAX_CONCURRENT && fetchQueue.length > 0) {
+        const job = fetchQueue.shift();
+        if (job.isStillRelevant && !job.isStillRelevant()) {
+          job.resolve(null);
+          continue;
+        }
+        activeFetches++;
+        Promise.resolve()
+          .then(job.taskFn)
+          .then(res => job.resolve(res))
+          .catch(() => job.resolve(null))
+          .finally(() => {
+            activeFetches--;
+            pumpQueue();
+          });
+      }
+    }
+
+    function notifyStats() {
+      const el = document.getElementById('archive-stats');
+      const clearBtn = document.getElementById('btn-clear-archive');
+      if (el) {
+        el.textContent = totalCount
+          ? `${totalCount.toLocaleString()} saved photo${totalCount === 1 ? '' : 's'} · ${formatBytes(totalBytes)}`
+          : '0 saved photos';
+      }
+      if (clearBtn) clearBtn.hidden = totalCount === 0;
+      listeners.forEach(fn => fn());
+    }
+
+    function indexMetaRecord(rec) {
+      let list = metaByPreset.get(rec.presetId);
+      if (!list) {
+        list = [];
+        metaByPreset.set(rec.presetId, list);
+      }
+      const existingIdx = list.findIndex(x => x.key === rec.key);
+      if (existingIdx >= 0) {
+        totalBytes -= (list[existingIdx].size || 0);
+        list[existingIdx] = rec;
+      } else {
+        list.push(rec);
+        totalCount++;
+      }
+      totalBytes += (rec.size || 0);
+      list.sort((a, b) => b.takenAt - a.takenAt);
+    }
+
+    const ready = new Promise((resolve) => {
+      if (typeof indexedDB === 'undefined') {
+        notifyStats();
+        resolve();
+        return;
+      }
+      try {
+        navigator.storage?.persist?.().catch(() => {});
+        const req = indexedDB.open(DB_NAME, DB_VERSION);
+        req.onupgradeneeded = () => {
+          const idb = req.result;
+          if (!idb.objectStoreNames.contains('meta')) {
+            const ms = idb.createObjectStore('meta', { keyPath: 'key' });
+            ms.createIndex('by_preset', 'presetId', { unique: false });
+            ms.createIndex('by_takenAt', 'takenAt', { unique: false });
+          }
+          if (!idb.objectStoreNames.contains('blobs')) {
+            idb.createObjectStore('blobs', { keyPath: 'key' });
+          }
+        };
+        req.onsuccess = () => {
+          db = req.result;
+          const tx = db.transaction('meta', 'readonly');
+          const allReq = tx.objectStore('meta').getAll();
+          allReq.onsuccess = () => {
+            for (const rec of allReq.result || []) indexMetaRecord(rec);
+            notifyStats();
+            resolve();
+          };
+          allReq.onerror = () => { notifyStats(); resolve(); };
+        };
+        req.onerror = () => { notifyStats(); resolve(); };
+      } catch (_) {
+        notifyStats();
+        resolve();
+      }
+    });
+
+    function saveRecord(meta, blob) {
+      indexMetaRecord(meta);
+      if (!objectUrls.has(meta.key)) {
+        objectUrls.set(meta.key, URL.createObjectURL(blob));
+      }
+      notifyStats();
+
+      if (!db) {
+        memoryBlobs.set(meta.key, blob);
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(['meta', 'blobs'], 'readwrite');
+          tx.objectStore('meta').put(meta);
+          tx.objectStore('blobs').put({ key: meta.key, blob });
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch (_) {
+          resolve();
+        }
+      });
+    }
+
+    async function getObjectUrl(key) {
+      if (objectUrls.has(key)) return objectUrls.get(key);
+      if (!db) {
+        const b = memoryBlobs.get(key);
+        if (!b) return null;
+        const u = URL.createObjectURL(b);
+        objectUrls.set(key, u);
+        return u;
+      }
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction('blobs', 'readonly');
+          const req = tx.objectStore('blobs').get(key);
+          req.onsuccess = () => {
+            const row = req.result;
+            if (row && row.blob) {
+              const u = URL.createObjectURL(row.blob);
+              objectUrls.set(key, u);
+              resolve(u);
+            } else {
+              resolve(null);
+            }
+          };
+          req.onerror = () => resolve(null);
+        } catch (_) {
+          resolve(null);
+        }
+      });
+    }
+
+    function getHistory(presetId) {
+      return metaByPreset.get(presetId) || [];
+    }
+
+    function getLatestMeta(presetId) {
+      const list = metaByPreset.get(presetId);
+      return list && list.length ? list[0] : null;
+    }
+
+    async function loadPreset(presetId, stationId = '', opts = {}) {
+      const { forceNetwork = false, cacheOnly = false, onEarlyCache = null, isStillRelevant = null } = opts;
+      await ready;
+
+      const latest = getLatestMeta(presetId);
+      let cachedUrl = null;
+      if (latest) {
+        cachedUrl = await getObjectUrl(latest.key);
+        if (cachedUrl && onEarlyCache) onEarlyCache(latest, cachedUrl);
+      }
+
+      const knownMeasured = state.presetMeasuredTime.get(presetId) || 0;
+
+      // Always serve from IndexedDB when cacheOnly or when we already have the newest measuredTime
+      if (cacheOnly) {
+        return (latest && cachedUrl) ? { meta: latest, url: cachedUrl, fromCache: true } : null;
+      }
+
+      if (!forceNetwork && latest && cachedUrl) {
+        if (knownMeasured && latest.takenAt >= knownMeasured) {
+          return { meta: latest, url: cachedUrl, fromCache: true };
+        }
+        if (!knownMeasured && (Date.now() - latest.savedAt < 5 * 60 * 1000)) {
+          return { meta: latest, url: cachedUrl, fromCache: true };
+        }
+      }
+
+      // Honor HTTP 429 cooldown so CloudFront's 5-min window actually recovers
+      if (Date.now() < rateLimitedUntil) {
+        return (latest && cachedUrl) ? { meta: latest, url: cachedUrl, fromCache: true, rateLimited: true } : { rateLimited: true };
+      }
+
+      const inflightKey = forceNetwork ? `${presetId}:force` : presetId;
+      if (inFlight.has(inflightKey)) return inFlight.get(inflightKey);
+
+      const work = enqueueFetch(async () => {
+        if (Date.now() < rateLimitedUntil) {
+          return (latest && cachedUrl) ? { meta: latest, url: cachedUrl, fromCache: true, rateLimited: true } : { rateLimited: true };
+        }
+        try {
+          const qs = knownMeasured ? `?v=${knownMeasured}` : (forceNetwork ? `?t=${Math.floor(Date.now() / 60000)}` : '');
+          const resp = await fetch(`https://weathercam.digitraffic.fi/${encodeURIComponent(presetId)}.jpg${qs}`, {
+            mode: 'cors',
+            cache: forceNetwork ? 'no-cache' : 'default'
+          });
+          if (resp.status === 429) {
+            rateLimitedUntil = Date.now() + 60 * 1000;
+            if (Date.now() - rateLimitNotifiedAt > 30000) {
+              rateLimitNotifiedAt = Date.now();
+              toast('Digitraffic rate limit — showing saved photos & pausing fetches for 60s');
+            }
+            return (latest && cachedUrl) ? { meta: latest, url: cachedUrl, fromCache: true, rateLimited: true } : { rateLimited: true };
+          }
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const ct = resp.headers.get('Content-Type') || '';
+          if (ct && !ct.startsWith('image/')) throw new Error(`Unexpected content-type: ${ct}`);
+
+          const lmHeader = resp.headers.get('Last-Modified');
+          const lmMs = lmHeader ? Date.parse(lmHeader) : NaN;
+          const takenAt = Number.isFinite(lmMs) ? lmMs : (knownMeasured || Date.now());
+
+          const blob = await resp.blob();
+          if (!blob || blob.size < 400) throw new Error('Empty image blob');
+
+          if (takenAt > (state.presetMeasuredTime.get(presetId) || 0)) {
+            state.presetMeasuredTime.set(presetId, takenAt);
+          }
+
+          const key = `${presetId}|${takenAt}`;
+          const meta = {
+            key,
+            presetId,
+            stationId: stationId || presetId.slice(0, 6),
+            takenAt,
+            savedAt: Date.now(),
+            size: blob.size
+          };
+          await saveRecord(meta, blob);
+          const url = objectUrls.get(key);
+          return { meta, url, fromCache: false };
+        } catch (_) {
+          if (latest && cachedUrl) {
+            return { meta: latest, url: cachedUrl, fromCache: true, stale: true };
+          }
+          return null;
+        } finally {
+          inFlight.delete(inflightKey);
+        }
+      }, isStillRelevant);
+
+      inFlight.set(inflightKey, work);
+      return work;
+    }
+
+    async function clearAll() {
+      await ready;
+      for (const u of objectUrls.values()) URL.revokeObjectURL(u);
+      objectUrls.clear();
+      memoryBlobs.clear();
+      metaByPreset.clear();
+      totalCount = 0;
+      totalBytes = 0;
+      if (db) {
+        await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(['meta', 'blobs'], 'readwrite');
+            tx.objectStore('meta').clear();
+            tx.objectStore('blobs').clear();
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          } catch (_) {
+            resolve();
+          }
+        });
+      }
+      notifyStats();
+    }
+
+    return {
+      ready,
+      loadPreset,
+      getHistory,
+      getLatestMeta,
+      getObjectUrl,
+      clearAll,
+      onChange: (fn) => listeners.add(fn),
+      getStats: () => ({ totalCount, totalBytes })
+    };
+  })();
+
+  // Bulk fetch exact measuredTime for every Finland weathercam preset (1 tiny gzipped call)
+  let measuredTimesSyncPromise = null;
+  async function syncMeasuredTimes() {
+    const run = (async () => {
+      try {
+        const resp = await fetch('https://tie.digitraffic.fi/api/weathercam/v1/stations/data', {
+          headers: { 'Accept': 'application/json' }
+        });
+        if (!resp.ok) return false;
+        const json = await resp.json();
+        let updated = 0;
+        for (const st of json.stations || []) {
+          for (const pr of st.presets || []) {
+            const t = pr.measuredTime ? Date.parse(pr.measuredTime) : NaN;
+            if (Number.isFinite(t)) {
+              const prev = state.presetMeasuredTime.get(pr.id) || 0;
+              if (t > prev) {
+                state.presetMeasuredTime.set(pr.id, t);
+                updated++;
+              }
+            }
+          }
+        }
+        if (updated > 0) {
+          refreshVisibleMapCards(false);
+          if (activeTrafficCam && sheetEl.classList.contains('open')) {
+            sheetBodyEl.querySelector('.carousel')?._syncLatest?.();
+          }
+        }
+        return true;
+      } catch (_) {
+        return false;
+      }
+    })();
+    measuredTimesSyncPromise = run;
+    return run;
+  }
 
   const SATELLITE_STYLE = {
     version: 8,
@@ -119,9 +526,9 @@
 
   function getOverlayConfig() {
     const w = window.innerWidth;
-    if (w <= 640) return { w: 118, h: 74, stem: 12, padX: 12, padY: 12, maxCards: 8, compact: true };
-    if (w <= 1024) return { w: 136, h: 85, stem: 12, padX: 14, padY: 14, maxCards: 12, compact: false };
-    return { w: 146, h: 91, stem: 12, padX: 14, padY: 14, maxCards: 18, compact: false };
+    if (w <= 640) return { w: 118, h: 74, stem: 12, padX: 12, padY: 12, maxCards: 6, compact: true };
+    if (w <= 1024) return { w: 136, h: 85, stem: 12, padX: 14, padY: 14, maxCards: 10, compact: false };
+    return { w: 146, h: 91, stem: 12, padX: 14, padY: 14, maxCards: 12, compact: false };
   }
 
   // ==========================================================================
@@ -246,12 +653,13 @@
   }
 
   // ==========================================================================
-  // 3. Desktop Hover Tooltip & Deck Picking
+  // 3. Desktop Hover Tooltip (with Stored Photo & Capture Timestamp)
   // ==========================================================================
   const tooltipEl = document.getElementById('deck-tooltip');
   let hoveredCardEntry = null;
   let lastCardTapTs = 0;
   let lastDeckClickTs = 0;
+  let tooltipReqToken = 0;
 
   function clearHoveredCard() {
     if (hoveredCardEntry) {
@@ -273,15 +681,45 @@
     const kind = layerId.includes('traffic') ? 'traffic' : layerId.includes('speed') ? 'speed' : 'surv';
     let html = '';
 
+    const token = ++tooltipReqToken;
     if (kind === 'traffic') {
       const pid = cam.p && cam.p[state.presetIndexById[cam.id] || 0];
-      const imgUrl = pid ? `https://weathercam.digitraffic.fi/${esc(pid)}.jpg?t=${state.picCacheTs}` : '';
+      const latestMeta = pid ? photoStore.getLatestMeta(pid) : null;
+      const knownTime = latestMeta?.takenAt || (pid ? state.presetMeasuredTime.get(pid) : null);
+      const histCount = pid ? photoStore.getHistory(pid).length : 0;
       html = `
         <div class="tt-tag" style="color:var(--cyan);">Kelikamera · ${esc(cam.r || cam.id)}</div>
         <div class="tt-title">${esc(formatCamShortName(cam))}</div>
-        <div class="tt-sub">${esc(cam.city || 'Finland')} · ${(cam.p || []).length} views</div>
-        ${imgUrl ? `<img class="tt-thumb" src="${imgUrl}" alt="${esc(cam.n)}" />` : ''}
+        <div class="tt-sub">${esc(cam.city || 'Finland')} · ${(cam.p || []).length} views${histCount > 1 ? ` · ${histCount} saved` : ''}</div>
+        ${pid ? `
+          <div class="tt-thumb-wrap">
+            <img class="tt-thumb" id="tt-live-img" alt="${esc(cam.n)}" />
+            <span class="tt-time" id="tt-live-time">${esc(knownTime ? formatCompactTime(knownTime) : '—')}</span>
+          </div>` : ''}
       `;
+      if (pid) {
+        // Tooltip uses stored cache first so hovering never burns rate limit
+        photoStore.loadPreset(pid, cam.id, {
+          cacheOnly: true,
+          onEarlyCache: (meta, url) => {
+            if (token !== tooltipReqToken) return;
+            const img = document.getElementById('tt-live-img');
+            const tm = document.getElementById('tt-live-time');
+            if (img) img.src = url;
+            if (tm) tm.textContent = formatCompactTime(meta.takenAt);
+          }
+        }).then(res => {
+          if (token !== tooltipReqToken) return;
+          const img = document.getElementById('tt-live-img');
+          const tm = document.getElementById('tt-live-time');
+          if (res?.url && img) {
+            img.src = res.url;
+            if (tm && res.meta) tm.textContent = formatCompactTime(res.meta.takenAt);
+          } else if (img) {
+            img.parentElement.style.display = 'none';
+          }
+        });
+      }
     } else if (kind === 'speed') {
       const isRed = cam.t === 'speed_redlight' || cam.t === 'redlight';
       html = `
@@ -504,12 +942,10 @@
   }
 
   // ==========================================================================
-  // 5. Non-Blocking Live Camera Picture Overlay Engine
-  //    Cards use pointer-events: none so 1-finger pan, 2-finger pinch/rotate/tilt
-  //    and mouse wheel work seamlessly right over every photo card!
+  // 5. Non-Blocking Live Camera Picture Overlay Engine (Backed by PhotoStore)
   // ==========================================================================
   const overlayLayerEl = document.getElementById('cam-overlay-layer');
-  const activeCardNodes = new Map(); // cam.id -> { el, inner, img, counterEl, cam, ts, compact }
+  const activeCardNodes = new Map(); // cam.id -> { el, inner, img, counterEl, timeEl, cam, pid, loadSeq, ts, compact, zIndex }
   let overlayRaf = null;
 
   function scheduleOverlaySync() {
@@ -524,6 +960,58 @@
     clearHoveredCard();
     for (const entry of activeCardNodes.values()) entry.el.remove();
     activeCardNodes.clear();
+  }
+
+  let settledFetchTimer = null;
+  function scheduleSettledCardFetches(delayMs = 360) {
+    clearTimeout(settledFetchTimer);
+    settledFetchTimer = setTimeout(async () => {
+      if (measuredTimesSyncPromise) {
+        await Promise.race([measuredTimesSyncPromise, new Promise(r => setTimeout(r, 2000))]);
+      }
+      refreshVisibleMapCards(false);
+    }, delayMs);
+  }
+
+  function loadCardImage(entry, pid, { forceNetwork = false, cacheOnly = false } = {}) {
+    const seq = ++entry.loadSeq;
+    entry.pid = pid;
+    entry.ts = state.picCacheTs;
+
+    const existing = photoStore.getLatestMeta(pid);
+    const knownTime = existing?.takenAt || state.presetMeasuredTime.get(pid);
+    if (entry.timeEl && knownTime) {
+      entry.timeEl.textContent = formatCompactTime(knownTime);
+    }
+
+    photoStore.loadPreset(pid, entry.cam.id, {
+      forceNetwork,
+      cacheOnly,
+      isStillRelevant: () => activeCardNodes.get(entry.cam.id) === entry && entry.pid === pid,
+      onEarlyCache: (meta, url) => {
+        if (entry.loadSeq !== seq) return;
+        if (entry.img.src !== url) entry.img.src = url;
+        entry.img.classList.add('loaded');
+        if (entry.timeEl) entry.timeEl.textContent = formatCompactTime(meta.takenAt);
+      }
+    }).then((res) => {
+      if (!res || entry.loadSeq !== seq) return;
+      if (res.url && entry.img.src !== res.url) {
+        entry.img.src = res.url;
+      }
+      if (entry.timeEl && res.meta?.takenAt) {
+        entry.timeEl.textContent = formatCompactTime(res.meta.takenAt);
+      }
+    });
+  }
+
+  function refreshVisibleMapCards(forceNetwork = false) {
+    for (const entry of activeCardNodes.values()) {
+      const presets = entry.cam.p || [];
+      const idx = state.presetIndexById[entry.cam.id] || 0;
+      const pid = presets[idx] || presets[0];
+      if (pid) loadCardImage(entry, pid, { forceNetwork, cacheOnly: false });
+    }
   }
 
   function createLiveCamCard(cam, cfg) {
@@ -545,7 +1033,10 @@
             <span class="live-pill"><span class="live-dot"></span>${esc(roadTag)}</span>
             ${presets.length > 1 ? `<span class="preset-pill">${idx + 1}/${presets.length} ↻</span>` : ''}
           </div>
-          <div class="live-cam-cap">${esc(shortName)}</div>
+          <div class="live-cam-cap">
+            <span class="live-cam-name">${esc(shortName)}</span>
+            <span class="live-cam-time"></span>
+          </div>
         </div>
       </div>
       <div class="live-cam-stem"></div>
@@ -554,12 +1045,18 @@
     const inner = el.querySelector('.live-cam-inner');
     const img = el.querySelector('img');
     const counterEl = el.querySelector('.preset-pill');
+    const timeEl = el.querySelector('.live-cam-time');
     img.addEventListener('load', () => img.classList.add('loaded'));
     img.addEventListener('error', () => { img.style.opacity = '0.25'; });
-    img.src = `https://weathercam.digitraffic.fi/${pid}.jpg?t=${state.picCacheTs}`;
 
     overlayLayerEl.appendChild(el);
-    return { el, inner, img, counterEl, cam, ts: state.picCacheTs, compact: cfg.compact, zIndex: 50 };
+    const entry = { el, inner, img, counterEl, timeEl, cam, pid, loadSeq: 0, ts: state.picCacheTs, compact: cfg.compact, zIndex: 50 };
+    // Render instantly from IndexedDB cache; network fetch fires only after map settles!
+    if (pid) {
+      loadCardImage(entry, pid, { cacheOnly: true });
+      scheduleSettledCardFetches(360);
+    }
+    return entry;
   }
 
   function cycleCardPreset(entry, dir = 1) {
@@ -571,7 +1068,7 @@
     const nextPid = presets[next];
     if (entry.counterEl) entry.counterEl.textContent = `${next + 1}/${presets.length} ↻`;
     entry.img.classList.remove('loaded');
-    entry.img.src = `https://weathercam.digitraffic.fi/${nextPid}.jpg?t=${state.picCacheTs}`;
+    loadCardImage(entry, nextPid, { forceNetwork: false, cacheOnly: false });
     entry.el.classList.add('pulse');
     setTimeout(() => entry.el.classList.remove('pulse'), 180);
   }
@@ -600,8 +1097,6 @@
     const vw = window.innerWidth;
     const vh = window.innerHeight;
 
-    // Treat actual visible UI panels as exclusion obstacles so photo cards
-    // fill all free map space (e.g. top-right on desktop) without ever colliding
     const placedRects = [];
     const addObstacle = (el, pad = 8) => {
       if (!el || el.hidden) return;
@@ -617,8 +1112,8 @@
     };
     addObstacle(document.getElementById('topbar'), 10);
     addObstacle(document.getElementById('map-controls'), 10);
-    const sheetEl = document.getElementById('sheet');
-    if (sheetEl.classList.contains('open')) addObstacle(sheetEl, 10);
+    const sheetElRef = document.getElementById('sheet');
+    if (sheetElRef.classList.contains('open')) addObstacle(sheetElRef, 10);
 
     const safeLeft = 10;
     const safeRight = vw - 10;
@@ -696,9 +1191,11 @@
         }
         const idx = state.presetIndexById[c.id] || 0;
         const pid = c.p[idx] || c.p[0];
-        if (entry.ts !== state.picCacheTs) {
-          entry.img.src = `https://weathercam.digitraffic.fi/${pid}.jpg?t=${state.picCacheTs}`;
-          entry.ts = state.picCacheTs;
+        if (entry.pid !== pid) {
+          loadCardImage(entry, pid, { cacheOnly: true });
+          scheduleSettledCardFetches(360);
+        } else if (entry.ts !== state.picCacheTs) {
+          loadCardImage(entry, pid, { forceNetwork: false, cacheOnly: false });
         }
         if (entry.counterEl) {
           entry.counterEl.textContent = `${idx + 1}/${c.p.length} ↻`;
@@ -714,9 +1211,6 @@
 
   // ==========================================================================
   // 6. Unified Pointer/Touch Map Controller
-  //    - Clean tap hit-testing on photo cards (never steals pan/pinch/tilt!)
-  //    - Long-press (touch) & right-click (desktop) for 15 km nearby scan
-  //    - Mouse-only hover zoom on live photo cards
   // ==========================================================================
   const mapEl = document.getElementById('map');
   const longPressRing = document.getElementById('longpress-ring');
@@ -744,7 +1238,7 @@
       return;
     }
 
-    if (e.button === 2) return; // right-click handled separately
+    if (e.button === 2) return;
 
     const cardHit = hitTestLiveCard(e.clientX, e.clientY);
     tapState = {
@@ -758,7 +1252,6 @@
       longPressFired: false
     };
 
-    // Touch long-press on map -> 15 km nearby scan
     if (e.pointerType === 'touch' && !cardHit) {
       const startX = e.clientX;
       const startY = e.clientY;
@@ -796,7 +1289,6 @@
       return;
     }
 
-    // Desktop mouse-only card hover preview
     if (e.pointerType === 'mouse' && e.buttons === 0) {
       setPointerMode('mouse');
       const hit = hitTestLiveCard(e.clientX, e.clientY);
@@ -837,7 +1329,6 @@
           }
           return;
         }
-        // Check if empty map was tapped (neither card nor deck pin)
         setTimeout(() => {
           if (performance.now() - lastDeckClickTs > 90 && performance.now() - lastCardTapTs > 90 && !tsRef.longPressFired) {
             closeTopPanels();
@@ -857,7 +1348,6 @@
     clearHoveredCard();
   });
 
-  // Prevent double-tap/double-click zoom when rapidly tapping live camera cards
   mapEl.addEventListener('dblclick', (e) => {
     if (hitTestLiveCard(e.clientX, e.clientY)) {
       e.preventDefault();
@@ -865,7 +1355,6 @@
     }
   }, true);
 
-  // Desktop right-click (distinguished from right-drag 3D rotate)
   let rightDownPos = null;
   mapEl.addEventListener('mousedown', (e) => {
     if (e.button === 2) rightDownPos = { x: e.clientX, y: e.clientY };
@@ -978,7 +1467,7 @@
   });
 
   // ==========================================================================
-  // 8. Camera Sheet (Draggable Bottom Sheet on Mobile + Swipeable Carousel)
+  // 8. Camera Sheet (Draggable Mobile Bottom Sheet + Carousel + History Strip)
   // ==========================================================================
   const sheetEl = document.getElementById('sheet');
   const sheetBodyEl = document.getElementById('sheet-body');
@@ -1015,7 +1504,7 @@
   let sheetDrag = null;
   function startSheetDrag(e) {
     if (window.innerWidth > 760 || !sheetEl.classList.contains('open')) return;
-    if (e.target.closest('.carousel, button, a')) return;
+    if (e.target.closest('.carousel, .history-strip, button, a')) return;
     const isHeader = !!e.target.closest('.sheet-handle-bar, .sheet-header');
     if (!isHeader && sheetBodyEl.scrollTop > 0) return;
 
@@ -1055,7 +1544,6 @@
     sheetDrag.lastY = pt.clientY;
     sheetDrag.lastT = now;
 
-    // Rubber-band resistance when pulling upward
     const clampedDy = dy < 0 ? dy * 0.18 : dy;
     sheetDrag.dy = clampedDy;
     sheetEl.classList.add('dragging');
@@ -1086,21 +1574,142 @@
     navigator.clipboard?.writeText(txt).then(() => toast(`Copied ${txt}`)).catch(() => toast(txt));
   }
 
-  // Swipeable Carousel inside Camera Sheet
+  // Swipeable Carousel + Stored Previous Pictures Filmstrip
   function bindSheetCarousel(cam) {
     const carousel = sheetBodyEl.querySelector('.carousel');
     if (!carousel) return;
     const track = carousel.querySelector('.carousel-track');
+    const slideImgs = Array.from(carousel.querySelectorAll('.carousel-slide img'));
     const dots = Array.from(sheetBodyEl.querySelectorAll('.carousel-dot'));
     const countEl = carousel.querySelector('.carousel-count');
     const captionEl = carousel.querySelector('.carousel-caption');
+    const timePillEl = carousel.querySelector('.carousel-time-pill');
+    const histBlockEl = sheetBodyEl.querySelector('.history-block');
+    const histCountEl = sheetBodyEl.querySelector('.history-count-label');
+    const histRelEl = sheetBodyEl.querySelector('.history-rel-label');
+    const histStripEl = sheetBodyEl.querySelector('.history-strip');
+
     const presets = cam.p || [];
     let idx = Math.min(state.presetIndexById[cam.id] || 0, Math.max(0, presets.length - 1));
+    // Track which stored snapshot key is currently selected per preset (null = latest)
+    const selectedHistKeyByPreset = new Map();
+    const slideMeta = new Array(presets.length).fill(null);
 
     function getPresetName(i) {
       const detail = state.stationCache[cam.id];
       const pr = detail?.properties?.presets?.find(p => p.id === presets[i]);
       return pr?.presentationName || `View ${i + 1}`;
+    }
+
+    function updateTimeOverlay() {
+      const pid = presets[idx];
+      const hist = photoStore.getHistory(pid);
+      const selectedKey = selectedHistKeyByPreset.get(pid);
+      const activeRec = (selectedKey ? hist.find(h => h.key === selectedKey) : hist[0]) || slideMeta[idx];
+      const isArchive = !!(selectedKey && hist[0] && selectedKey !== hist[0].key);
+      const takenAt = activeRec?.takenAt || state.presetMeasuredTime.get(pid);
+
+      if (timePillEl) {
+        timePillEl.classList.toggle('archive', isArchive);
+        if (takenAt) {
+          timePillEl.textContent = isArchive
+            ? `ARCHIVE · ${formatFullTime(takenAt)}`
+            : `● ${formatFullTime(takenAt)}`;
+        } else {
+          timePillEl.textContent = '● Loading...';
+        }
+      }
+      if (histRelEl) {
+        histRelEl.textContent = takenAt ? formatRelativeTime(takenAt) : '';
+      }
+    }
+
+    let histRenderToken = 0;
+    async function renderHistoryStrip() {
+      if (!histStripEl || !histBlockEl) return;
+      const pid = presets[idx];
+      const hist = photoStore.getHistory(pid);
+      const token = ++histRenderToken;
+
+      if (!hist.length) {
+        histBlockEl.hidden = true;
+        return;
+      }
+
+      histBlockEl.hidden = false;
+      if (histCountEl) {
+        histCountEl.textContent = hist.length === 1
+          ? 'Saved · 1 photo'
+          : `Saved history · ${hist.length} photos`;
+      }
+
+      const selectedKey = selectedHistKeyByPreset.get(pid) || hist[0].key;
+      const latestKey = hist[0].key;
+
+      // Resolve blob URLs for stored snapshots
+      const urls = await Promise.all(hist.map(h => photoStore.getObjectUrl(h.key)));
+      if (token !== histRenderToken) return;
+
+      histStripEl.innerHTML = hist.map((h, i) => {
+        const active = h.key === selectedKey;
+        const isArch = h.key !== latestKey;
+        const u = urls[i];
+        return `<button class="hist-thumb${active ? ' active' : ''}${isArch ? ' archive' : ''}" data-hist-key="${esc(h.key)}" type="button" title="${esc(formatFullTime(h.takenAt, true))}">
+          ${u ? `<img src="${u}" alt="${esc(formatFullTime(h.takenAt))}" loading="lazy" />` : ''}
+          <span class="hist-thumb-time">${esc(formatCompactTime(h.takenAt))}</span>
+        </button>`;
+      }).join('');
+    }
+
+    async function selectHistoryKey(pid, key) {
+      const hist = photoStore.getHistory(pid);
+      const rec = hist.find(h => h.key === key);
+      if (!rec) return;
+      const isLatest = hist[0] && hist[0].key === key;
+      selectedHistKeyByPreset.set(pid, isLatest ? null : key);
+      const url = await photoStore.getObjectUrl(key);
+      const slideIdx = presets.indexOf(pid);
+      if (slideIdx >= 0 && slideImgs[slideIdx] && url) {
+        slideImgs[slideIdx].src = url;
+        slideMeta[slideIdx] = rec;
+      }
+      updateTimeOverlay();
+      renderHistoryStrip();
+    }
+
+    histStripEl?.addEventListener('click', (e) => {
+      const thumb = e.target.closest('[data-hist-key]');
+      if (!thumb) return;
+      selectHistoryKey(presets[idx], thumb.dataset.histKey);
+    });
+
+    function loadSlide(i, forceNetwork = false) {
+      const pid = presets[i];
+      const imgEl = slideImgs[i];
+      if (!pid || !imgEl) return;
+      photoStore.loadPreset(pid, cam.id, {
+        forceNetwork,
+        onEarlyCache: (meta, url) => {
+          if (!selectedHistKeyByPreset.get(pid)) {
+            imgEl.src = url;
+            slideMeta[i] = meta;
+            if (i === idx) {
+              updateTimeOverlay();
+              renderHistoryStrip();
+            }
+          }
+        }
+      }).then((res) => {
+        if (!res || activeTrafficCam?.id !== cam.id) return;
+        if (!selectedHistKeyByPreset.get(pid)) {
+          if (res.url) imgEl.src = res.url;
+          slideMeta[i] = res.meta;
+        }
+        if (i === idx) {
+          updateTimeOverlay();
+          renderHistoryStrip();
+        }
+      });
     }
 
     function goTo(nextIdx, animate = true) {
@@ -1112,12 +1721,26 @@
       if (countEl) countEl.textContent = `${idx + 1} / ${presets.length}`;
       if (captionEl) captionEl.textContent = getPresetName(idx);
       dots.forEach((d, i) => d.classList.toggle('active', i === idx));
+      // Lazy-load ONLY the angle the user is viewing (zero wasted fetches!)
+      loadSlide(idx, false);
+      updateTimeOverlay();
+      renderHistoryStrip();
       scheduleOverlaySync();
     }
 
+    // Load only active angle on open; sibling angles load lazily when swiped to
     goTo(idx, false);
+
     carousel._updateCaption = () => {
       if (captionEl) captionEl.textContent = getPresetName(idx);
+    };
+    carousel._refreshAll = async () => {
+      selectedHistKeyByPreset.clear();
+      const synced = await syncMeasuredTimes();
+      loadSlide(idx, !synced);
+    };
+    carousel._syncLatest = () => {
+      loadSlide(idx, false);
     };
 
     carousel.querySelector('.carousel-arrow.prev')?.addEventListener('click', (e) => {
@@ -1176,15 +1799,17 @@
       }
     });
 
-    // Click/tap slide to open fullscreen touch-zoomable Lightbox
+    // Tap slide -> open fullscreen touch Lightbox (supports both Angles & Saved History modes!)
     carousel.addEventListener('click', (e) => {
       if (e.target.closest('.carousel-arrow')) return;
       if (performance.now() - lastSwipeTs < 350) return;
-      const items = presets.map((pid, i) => ({
-        url: `https://weathercam.digitraffic.fi/${pid}.jpg`,
-        caption: `${formatCamShortName(cam)} · ${getPresetName(i)} (${pid})`
-      }));
-      openLightbox(items, idx);
+      const pid = presets[idx];
+      const hist = photoStore.getHistory(pid);
+      const selectedKey = selectedHistKeyByPreset.get(pid);
+      const viewingArchive = !!(selectedKey && hist[0] && selectedKey !== hist[0].key);
+      const startMode = (viewingArchive || (presets.length === 1 && hist.length > 1)) ? 'history' : 'angles';
+      const startHistIdx = selectedKey ? Math.max(0, hist.findIndex(h => h.key === selectedKey)) : 0;
+      openCameraLightbox(cam, idx, getPresetName, startMode, startHistIdx);
     });
   }
 
@@ -1194,7 +1819,6 @@
     updateDeckLayers();
     scheduleOverlaySync();
 
-    const ts = state.picCacheTs;
     const presets = cam.p || [];
     const nearSpeed = state.data.speed
       .map(s => ({ s, d: haversineKm(cam.lat, cam.lon, s.lat, s.lon) }))
@@ -1204,13 +1828,15 @@
 
     const slidesHtml = presets.map(pid => `
       <div class="carousel-slide">
-        <img src="https://weathercam.digitraffic.fi/${esc(pid)}.jpg?t=${ts}" loading="eager" alt="${esc(pid)}"
-             onerror="this.parentElement.innerHTML='<div class=cam-img-err>Image temporarily unavailable</div>'" />
+        <img alt="${esc(pid)}" />
       </div>
     `).join('');
 
     const carouselHtml = presets.length ? `
       <div class="carousel">
+        <div class="carousel-top-bar">
+          <span class="carousel-time-pill">● Loading...</span>
+        </div>
         <div class="carousel-track">${slidesHtml}</div>
         ${presets.length > 1 ? `
           <button class="carousel-arrow prev" type="button" aria-label="Previous view">‹</button>
@@ -1226,6 +1852,13 @@
           ${presets.map((_, i) => `<button class="carousel-dot${i === 0 ? ' active' : ''}" type="button" aria-label="View ${i + 1}"></button>`).join('')}
         </div>
       ` : ''}
+      <div class="history-block" hidden>
+        <div class="panel-label" style="margin-bottom:2px;">
+          <span class="history-count-label">Saved history</span>
+          <span class="history-rel-label mono-accent"></span>
+        </div>
+        <div class="history-strip"></div>
+      </div>
     ` : '';
 
     const nearHtml = nearSpeed.length ? `
@@ -1260,7 +1893,7 @@
     );
     bindSheetCarousel(cam);
 
-    // Lazy-fetch richer Finnish station & preset labels from Digitraffic
+    // Fetch exact per-station metadata & measuredTime from Digitraffic
     try {
       let detail = state.stationCache[cam.id];
       if (!detail) {
@@ -1294,11 +1927,15 @@
       .map(t => ({ t, d: haversineKm(cam.lat, cam.lon, t.lat, t.lon) }))
       .sort((a, b) => a.d - b.d)[0];
 
-    const nearCamHtml = nearTraffic && nearTraffic.d <= 20 && nearTraffic.t.p?.[0] ? `
+    const nearPid = nearTraffic && nearTraffic.d <= 20 ? nearTraffic.t.p?.[0] : null;
+    const nearCamHtml = nearPid ? `
       <div>
         <div class="panel-label">Nearest live road cam (${nearTraffic.d.toFixed(1)} km)</div>
         <div class="mini-cam-card" data-jump-traffic="${esc(nearTraffic.t.id)}">
-          <img src="https://weathercam.digitraffic.fi/${esc(nearTraffic.t.p[0])}.jpg?t=${state.picCacheTs}" loading="lazy" alt="${esc(nearTraffic.t.n)}" />
+          <div class="mini-cam-img-wrap">
+            <img id="speed-near-cam-img" alt="${esc(nearTraffic.t.n)}" />
+            <span class="mini-cam-time" id="speed-near-cam-time">—</span>
+          </div>
           <div class="mini-cam-meta">
             <span>${esc(formatCamShortName(nearTraffic.t))}</span>
             <span>Open →</span>
@@ -1332,10 +1969,27 @@
     openSheet(
       isRed ? 'SPEED + RED-LIGHT' : 'PELTIPOLIISI',
       isRed ? 'var(--amber)' : 'var(--rose)',
-      cam.n || (cam.near ? `Near ${cam.near}` : `Speed Camera`),
+      cam.n || (cam.near ? `Near ${cam.near}` : 'Speed Camera'),
       `${cam.city || 'Finland'}${cam.cd != null ? ` · ${cam.cd} km` : ''}`,
       html
     );
+
+    if (nearPid) {
+      photoStore.loadPreset(nearPid, nearTraffic.t.id, {
+        onEarlyCache: (meta, url) => {
+          const img = document.getElementById('speed-near-cam-img');
+          const tm = document.getElementById('speed-near-cam-time');
+          if (img) img.src = url;
+          if (tm) tm.textContent = formatFullTime(meta.takenAt);
+        }
+      }).then((res) => {
+        if (!res) return;
+        const img = document.getElementById('speed-near-cam-img');
+        const tm = document.getElementById('speed-near-cam-time');
+        if (img && res.url) img.src = res.url;
+        if (tm && res.meta?.takenAt) tm.textContent = formatFullTime(res.meta.takenAt);
+      });
+    }
   }
 
   function openSurvSheet(cam) {
@@ -1397,19 +2051,15 @@
     openSheet('NEARBY RADAR', 'var(--green)', `Within ${radiusKm} km`, `${lat.toFixed(4)}, ${lon.toFixed(4)}`, html);
   }
 
-  // Event delegation for actions inside sheet body
   sheetBodyEl.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action], [data-copy-lat], [data-jump-speed], [data-jump-traffic]');
     if (!btn) return;
 
     if (btn.dataset.action === 'refresh-pics') {
       state.picCacheTs = Date.now();
-      sheetBodyEl.querySelectorAll('.carousel-slide img').forEach(img => {
-        const base = img.src.split('?')[0];
-        img.src = `${base}?t=${state.picCacheTs}`;
-      });
-      scheduleOverlaySync();
-      toast('Refreshed live photos');
+      sheetBodyEl.querySelector('.carousel')?._refreshAll?.();
+      refreshVisibleMapCards(true);
+      toast('Refreshing & saving latest photos...');
     } else if (btn.dataset.action === 'clear-scan') {
       state.scanCenter = null;
       updateDeckLayers();
@@ -1432,19 +2082,26 @@
   });
 
   // ==========================================================================
-  // 9. Touch-Zoomable & Swipeable Fullscreen Lightbox
+  // 9. Touch-Zoomable & Swipeable Fullscreen Lightbox (Angles + History Modes)
   // ==========================================================================
   const lbEl = document.getElementById('lightbox');
   const lbStage = document.getElementById('lb-stage');
   const lbImg = document.getElementById('lightbox-img');
   const lbCap = document.getElementById('lightbox-cap');
+  const lbTime = document.getElementById('lightbox-time');
   const lbCounter = document.getElementById('lb-counter');
+  const lbModeBtn = document.getElementById('lb-mode-btn');
   const lbDots = document.getElementById('lb-dots');
   const lbPrev = document.getElementById('lb-prev');
   const lbNext = document.getElementById('lb-next');
 
   const lb = {
-    items: [],
+    cam: null,
+    getPresetName: null,
+    mode: 'angles', // 'angles' | 'history'
+    angleIdx: 0,
+    histIdx: 0,
+    items: [], // { pid, key?, takenAt, caption, isArchive }
     idx: 0,
     scale: 1,
     tx: 0,
@@ -1457,7 +2114,8 @@
     startTx: 0,
     startTy: 0,
     lastTapTs: 0,
-    gestureMode: null // 'pan' | 'swipe-x' | 'dismiss-y' | 'pinch'
+    gestureMode: null,
+    renderSeq: 0
   };
 
   function applyLbTransform(animate = false) {
@@ -1473,25 +2131,113 @@
     applyLbTransform(animate);
   }
 
-  function renderLbSlide() {
-    const item = lb.items[lb.idx];
-    if (!item) return;
-    resetLbZoom(false);
-    lbImg.src = `${item.url}?t=${state.picCacheTs}`;
-    lbCap.textContent = item.caption;
-    lbCounter.textContent = lb.items.length > 1 ? `${lb.idx + 1} / ${lb.items.length}` : 'LIVE';
-    lbPrev.hidden = lb.items.length <= 1;
-    lbNext.hidden = lb.items.length <= 1;
-    lbDots.innerHTML = lb.items.length > 1
-      ? lb.items.map((_, i) => `<button class="carousel-dot${i === lb.idx ? ' active' : ''}" data-lb-dot="${i}" type="button"></button>`).join('')
-      : '';
+  function buildLbItems() {
+    if (!lb.cam) return;
+    const presets = lb.cam.p || [];
+    const nameFn = lb.getPresetName || ((i) => `View ${i + 1}`);
+    const baseName = formatCamShortName(lb.cam);
+
+    if (lb.mode === 'history') {
+      const pid = presets[lb.angleIdx] || presets[0];
+      const hist = photoStore.getHistory(pid);
+      lb.items = hist.map((rec, i) => ({
+        pid,
+        key: rec.key,
+        takenAt: rec.takenAt,
+        isArchive: i > 0,
+        caption: `${baseName} · ${nameFn(lb.angleIdx)} (${pid})`
+      }));
+      lb.idx = Math.max(0, Math.min(lb.items.length - 1, lb.histIdx));
+    } else {
+      lb.items = presets.map((pid, i) => {
+        const latest = photoStore.getLatestMeta(pid);
+        return {
+          pid,
+          key: latest?.key || null,
+          takenAt: latest?.takenAt || state.presetMeasuredTime.get(pid) || null,
+          isArchive: false,
+          caption: `${baseName} · ${nameFn(i)} (${pid})`
+        };
+      });
+      lb.idx = Math.max(0, Math.min(lb.items.length - 1, lb.angleIdx));
+    }
   }
 
-  function openLightbox(items, startIdx = 0) {
-    lb.items = items;
-    lb.idx = Math.max(0, Math.min(items.length - 1, startIdx));
+  async function renderLbSlide(forceNetwork = false) {
+    const seq = ++lb.renderSeq;
+    const item = lb.items[lb.idx];
+    if (!item) return;
+
+    resetLbZoom(false);
+    lbCap.textContent = item.caption;
+    lbPrev.hidden = lb.items.length <= 1;
+    lbNext.hidden = lb.items.length <= 1;
+
+    if (lb.mode === 'history') {
+      lbCounter.textContent = `${lb.idx + 1} / ${lb.items.length} · HISTORY`;
+      const hasMultiAngles = (lb.cam?.p?.length || 0) > 1;
+      lbModeBtn.hidden = !hasMultiAngles;
+      lbModeBtn.textContent = 'Angles';
+    } else {
+      lbCounter.textContent = lb.items.length > 1 ? `${lb.idx + 1} / ${lb.items.length}` : 'LIVE';
+      const histCount = photoStore.getHistory(item.pid).length;
+      lbModeBtn.hidden = histCount <= 1;
+      lbModeBtn.textContent = `History (${histCount})`;
+    }
+
+    const maxDots = 12;
+    lbDots.innerHTML = lb.items.length > 1 && lb.items.length <= maxDots
+      ? lb.items.map((_, i) => `<button class="carousel-dot${i === lb.idx ? ' active' : ''}" data-lb-dot="${i}" type="button"></button>`).join('')
+      : '';
+
+    const setTimeText = (ms, isArch) => {
+      lbTime.classList.toggle('archive', !!isArch);
+      if (Number.isFinite(ms)) {
+        const rel = formatRelativeTime(ms);
+        lbTime.textContent = `${isArch ? 'ARCHIVE · ' : 'TAKEN · '}${formatFullTime(ms, true)}${rel ? ` (${rel})` : ''}`;
+      } else {
+        lbTime.textContent = '';
+      }
+    };
+
+    setTimeText(item.takenAt, item.isArchive);
+
+    if (lb.mode === 'history' && item.key && !forceNetwork) {
+      const url = await photoStore.getObjectUrl(item.key);
+      if (seq === lb.renderSeq && url) lbImg.src = url;
+      return;
+    }
+
+    const res = await photoStore.loadPreset(item.pid, lb.cam?.id || '', {
+      forceNetwork,
+      onEarlyCache: (meta, url) => {
+        if (seq !== lb.renderSeq) return;
+        lbImg.src = url;
+        setTimeText(meta.takenAt, false);
+      }
+    });
+    if (seq !== lb.renderSeq || !res) return;
+    if (res.url) lbImg.src = res.url;
+    if (res.meta?.takenAt) {
+      item.takenAt = res.meta.takenAt;
+      setTimeText(res.meta.takenAt, false);
+    }
+    if (lb.mode === 'angles') {
+      const histCount = photoStore.getHistory(item.pid).length;
+      lbModeBtn.hidden = histCount <= 1;
+      lbModeBtn.textContent = `History (${histCount})`;
+    }
+  }
+
+  function openCameraLightbox(cam, angleIdx, getPresetName, mode = 'angles', histIdx = 0) {
+    lb.cam = cam;
+    lb.getPresetName = getPresetName;
+    lb.angleIdx = angleIdx;
+    lb.histIdx = histIdx;
+    lb.mode = mode;
     lb.pointers.clear();
-    renderLbSlide();
+    buildLbItems();
+    renderLbSlide(false);
     lbEl.classList.add('open');
   }
 
@@ -1504,25 +2250,44 @@
   function stepLb(dir) {
     if (lb.items.length <= 1) return;
     lb.idx = (lb.idx + dir + lb.items.length) % lb.items.length;
-    renderLbSlide();
+    if (lb.mode === 'angles') lb.angleIdx = lb.idx;
+    else lb.histIdx = lb.idx;
+    renderLbSlide(false);
   }
 
   lbPrev.addEventListener('click', () => stepLb(-1));
   lbNext.addEventListener('click', () => stepLb(1));
   document.getElementById('lb-close').addEventListener('click', closeLightbox);
-  document.getElementById('lb-refresh').addEventListener('click', () => {
+  lbModeBtn.addEventListener('click', () => {
+    lb.mode = lb.mode === 'angles' ? 'history' : 'angles';
+    lb.histIdx = 0;
+    buildLbItems();
+    renderLbSlide(false);
+  });
+  document.getElementById('lb-refresh').addEventListener('click', async () => {
     state.picCacheTs = Date.now();
-    renderLbSlide();
-    toast('Refreshed photo');
+    await syncMeasuredTimes();
+    if (lb.mode === 'history') {
+      const pid = lb.items[lb.idx]?.pid;
+      if (pid) await photoStore.loadPreset(pid, lb.cam?.id || '', { forceNetwork: true });
+      lb.histIdx = 0;
+      buildLbItems();
+      renderLbSlide(false);
+    } else {
+      renderLbSlide(true);
+    }
+    toast('Refreshed & archived photo');
   });
   lbDots.addEventListener('click', (e) => {
     const dot = e.target.closest('[data-lb-dot]');
     if (!dot) return;
     lb.idx = parseInt(dot.dataset.lbDot, 10);
-    renderLbSlide();
+    if (lb.mode === 'angles') lb.angleIdx = lb.idx;
+    else lb.histIdx = lb.idx;
+    renderLbSlide(false);
   });
 
-  // Pointer gestures for Lightbox (pinch-zoom, pan, double-tap zoom, swipe left/right, swipe down to close)
+  // Pointer gestures for Lightbox
   lbStage.addEventListener('pointerdown', (e) => {
     lbStage.setPointerCapture?.(e.pointerId);
     lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1590,7 +2355,6 @@
     const moved = Math.hypot(e.clientX - lb.dragStartX, e.clientY - lb.dragStartY);
     lb.pointers.delete(e.pointerId);
 
-    // Smoothly re-anchor when lifting one finger out of a 2-finger pinch
     if (lb.pointers.size === 1) {
       const [rem] = Array.from(lb.pointers.values());
       lb.dragStartX = rem.x;
@@ -1610,7 +2374,6 @@
         if (Math.abs(lb.ty) > 100) closeLightbox();
         else resetLbZoom(true);
       } else if (!lb.gestureMode && moved < 10) {
-        // Double-tap to zoom, or tap backdrop to close
         const now = performance.now();
         if (e.target === lbImg && now - lb.lastTapTs < 300) {
           lb.lastTapTs = 0;
@@ -1632,7 +2395,6 @@
     }
   });
 
-  // Trackpad pinch / mouse wheel zoom inside Lightbox
   lbStage.addEventListener('wheel', (e) => {
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.14 : 0.88;
@@ -1678,9 +2440,11 @@
       }
     } catch (e) { console.warn('Digitraffic refresh failed:', e); }
 
+    const synced = await syncMeasuredTimes();
     state.picCacheTs = Date.now();
     rebuildLayers();
-    toast(updatedT ? 'Updated live Fintraffic cameras' : 'Refreshed live photos');
+    refreshVisibleMapCards(!synced);
+    toast(updatedT ? 'Checked latest cameras & archived new photos' : 'Checked for new photos');
   }
 
   function locateUser() {
@@ -1771,7 +2535,6 @@
     compassArrow.style.transform = `rotate(${-bearing}deg)`;
     compassBtn.classList.toggle('hidden-ctrl', Math.abs(bearing) < 2);
 
-    // If user two-finger tilts into 3D on touch while 3D was off, seamlessly turn 3D on
     if (pitch > 12 && !state.enable3D) {
       state.enable3D = true;
       document.getElementById('pill-3d').classList.add('active');
@@ -1782,7 +2545,10 @@
   }
 
   let lastDeckZoomBucket = Math.floor(INITIAL_VIEW.zoom);
-  map.on('movestart', clearHoveredCard);
+  map.on('movestart', () => {
+    clearHoveredCard();
+    clearTimeout(settledFetchTimer);
+  });
   map.on('move', () => {
     syncHudFromCamera();
     scheduleOverlaySync();
@@ -1792,6 +2558,7 @@
       updateDeckLayers();
     }
   });
+  map.on('moveend', () => scheduleSettledCardFetches(320));
   map.on('resize', scheduleOverlaySync);
   map.on('style.load', () => {
     sync3DBuildings();
@@ -1804,10 +2571,6 @@
     syncHudFromCamera();
     document.getElementById('loading-banner').classList.add('hidden');
   });
-
-  // Render embedded cameras immediately without blocking on remote map tiles
-  rebuildLayers();
-  syncHudFromCamera();
 
   // Search bar interactions
   let searchDebounce = null;
@@ -1841,7 +2604,6 @@
     searchInput.focus();
   });
 
-  // City Quick Jump chips inside search panel
   document.querySelectorAll('#city-chips .chip').forEach(btn => {
     btn.addEventListener('click', () => {
       closeTopPanels();
@@ -1855,7 +2617,6 @@
     });
   });
 
-  // Options Popover toggle
   optionsBtn.addEventListener('click', () => {
     const opening = optionsPopover.hidden;
     closeTopPanels();
@@ -1864,6 +2625,28 @@
       optionsBtn.classList.add('active');
       optionsBtn.setAttribute('aria-expanded', 'true');
     }
+  });
+
+  // Two-tap safe archive clear (no clunky browser confirm popup)
+  let clearArmedTimer = null;
+  const clearArchiveBtn = document.getElementById('btn-clear-archive');
+  clearArchiveBtn.addEventListener('click', async () => {
+    if (!clearArchiveBtn.dataset.armed) {
+      clearArchiveBtn.dataset.armed = '1';
+      clearArchiveBtn.textContent = 'Tap again to clear';
+      clearTimeout(clearArmedTimer);
+      clearArmedTimer = setTimeout(() => {
+        delete clearArchiveBtn.dataset.armed;
+        clearArchiveBtn.textContent = 'Clear archive';
+      }, 3200);
+      return;
+    }
+    clearTimeout(clearArmedTimer);
+    delete clearArchiveBtn.dataset.armed;
+    clearArchiveBtn.textContent = 'Clear archive';
+    await photoStore.clearAll();
+    if (activeTrafficCam && sheetEl.classList.contains('open')) openTrafficSheet(activeTrafficCam);
+    toast('Cleared saved photo archive');
   });
 
   // Quick Filter Pills
@@ -1954,11 +2737,22 @@
     }
   });
 
-  // Auto-refresh live camera JPEGs every 5 minutes
-  setInterval(() => {
-    if (state.showLiveOverlay && document.visibilityState === 'visible') {
-      state.picCacheTs = Date.now();
-      scheduleOverlaySync();
+  // Startup: restore IndexedDB archive immediately, check latest measuredTime (1 call),
+  // then render cameras (reusing IndexedDB whenever unchanged!)
+  photoStore.ready.then(() => {
+    syncMeasuredTimes();
+    rebuildLayers();
+    syncHudFromCamera();
+  });
+
+  // Auto-check & archive new pictures every 5 minutes
+  setInterval(async () => {
+    if (document.visibilityState === 'visible') {
+      await syncMeasuredTimes();
+      if (state.showLiveOverlay) {
+        state.picCacheTs = Date.now();
+        refreshVisibleMapCards(false);
+      }
     }
   }, 5 * 60 * 1000);
 })();

@@ -137,6 +137,11 @@
         <button class="link-btn" id="exp-gpx" type="button">GPX</button>
       </span>
     </div>
+
+    <div class="opt-footer archive-footer">
+      <span id="archive-stats">0 saved photos</span>
+      <button class="link-btn danger-link" id="btn-clear-archive" type="button" hidden>Clear archive</button>
+    </div>
   </div>
 </header>
 
@@ -179,7 +184,10 @@
 <!-- Touch-Zoomable & Swipeable Fullscreen Lightbox -->
 <div id="lightbox" role="dialog" aria-modal="true" aria-label="Full camera view">
   <div class="lb-topbar">
-    <span id="lb-counter" class="lb-pill"></span>
+    <div class="lb-top-left">
+      <span id="lb-counter" class="lb-pill"></span>
+      <button class="lb-mode-btn" id="lb-mode-btn" type="button" hidden></button>
+    </div>
     <div class="lb-top-actions">
       <button class="lb-btn" id="lb-refresh" type="button" aria-label="Refresh photo" title="Refresh">↻</button>
       <button class="lb-btn" id="lb-close" type="button" aria-label="Close" title="Close">×</button>
@@ -188,9 +196,10 @@
   <div class="lb-stage" id="lb-stage">
     <img id="lightbox-img" src="" alt="Full camera view" draggable="false" />
   </div>
-  <button class="lb-nav prev" id="lb-prev" type="button" aria-label="Previous angle">‹</button>
-  <button class="lb-nav next" id="lb-next" type="button" aria-label="Next angle">›</button>
+  <button class="lb-nav prev" id="lb-prev" type="button" aria-label="Previous photo">‹</button>
+  <button class="lb-nav next" id="lb-next" type="button" aria-label="Next photo">›</button>
   <div class="lb-footer">
+    <div id="lightbox-time" class="lb-time"></div>
     <div id="lightbox-cap"></div>
     <div class="lb-dots" id="lb-dots"></div>
   </div>
