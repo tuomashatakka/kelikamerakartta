@@ -1,0 +1,17 @@
+{
+  "name": "liikennekamerat",
+  "version": "1.0.0",
+  "description": "Suomen liikennekamerat (Fintraffic Kelikamerat) ja peltipoliisit 3D-kartalla (**deck.gl** + **MapLibre GL**).",
+  "main": "app.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@tuomashatakka/eslint-config": "^4.2.1",
+    "eslint": "^10.17.0"
+  }
+}

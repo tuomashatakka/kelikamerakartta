@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Finland Traffic &amp; Speed Cameras 3D Map — deck.gl + Live Kelikamerat</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%230b0e14' stroke='%2300e5ff' stroke-width='3'/><circle cx='16' cy='16' r='5' fill='%2300e5ff'/></svg>" />
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.1.0/dist/maplibre-gl.css" />
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<div id="map"></div>
+<div id="cam-overlay-layer" aria-label="Live traffic camera photo overlays"></div>
+<div id="deck-tooltip"></div>
+
+<div id="loading-banner">
+  <span class="loader-dot"></span>
+  <span>Initializing 3D deck.gl map...</span>
+</div>
+
+<aside id="sidebar">
+  <div class="sb-header">
+    <div class="sb-title-row">
+      <div class="sb-title">✦ Finland Cameras 3D</div>
+      <span class="sb-badge" id="sync-badge">DECK.GL LIVE</span>
+    </div>
+    <div class="sb-sub">deck.gl WebGL + Live Fintraffic Kelikamerat &amp; OSM Peltipoliisit</div>
+  </div>
+
+  <div class="stats-grid">
+    <div class="stat-card cyan">
+      <div class="stat-val" id="stat-traffic">0</div>
+      <div class="stat-lbl">Traffic Cams</div>
+    </div>
+    <div class="stat-card rose">
+      <div class="stat-val" id="stat-speed">0</div>
+      <div class="stat-lbl">Speed Cams</div>
+    </div>
+    <div class="stat-card violet">
+      <div class="stat-val" id="stat-feeds">0</div>
+      <div class="stat-lbl">Live Feeds</div>
+    </div>
+  </div>
+
+  <div class="sb-body">
+    <!-- Search -->
+    <div>
+      <div class="section-label">
+        <span>Search Road / City / ID</span>
+        <span id="match-count" style="font-family:var(--mono);color:var(--cyan);"></span>
+      </div>
+      <div class="search-wrap">
+        <input id="search-input" class="search-input" type="text" placeholder="e.g. VT4, Helsinki, Kehä, C01503, 80..." autocomplete="off" />
+        <button id="search-clear" class="search-clear" title="Clear">×</button>
+      </div>
+      <div id="results-list" class="results-list" style="display:none;margin-top:6px;"></div>
+    </div>
+
+    <!-- Live Picture Overlay Controls -->
+    <div>
+      <div class="section-label">
+        <span>Live Map Photo Overlays</span>
+        <span id="overlay-count" style="font-family:var(--mono);color:var(--green);">0 shown</span>
+      </div>
+      <div class="toggle-list">
+        <div class="toggle-item active green" id="tog-live-overlay">
+          <div class="toggle-left">
+            <span class="dot green"></span>
+            <div>
+              <div class="toggle-title">Overlay Live Cam Pictures</div>
+              <div class="toggle-meta">Smart non-overlapping road photos on map</div>
+            </div>
+          </div>
+          <div class="switch"></div>
+        </div>
+      </div>
+      <div class="overlay-subcontrols" id="overlay-subcontrols">
+        <div class="chip-row" id="overlay-size-chips">
+          <button class="chip overlay-chip" data-size="sm">Compact</button>
+          <button class="chip overlay-chip active" data-size="md">Medium</button>
+          <button class="chip overlay-chip" data-size="lg">Large</button>
+        </div>
+        <button class="btn mini" id="btn-refresh-pics" title="Reload all overlaid camera pictures">↻ Pics</button>
+      </div>
+    </div>
+
+    <!-- Layers -->
+    <div>
+      <div class="section-label"><span>deck.gl WebGL Layers</span></div>
+      <div class="toggle-list">
+        <div class="toggle-item active" id="tog-traffic">
+          <div class="toggle-left">
+            <span class="dot cyan"></span>
+            <div>
+              <div class="toggle-title">Traffic / Weather Cams</div>
+              <div class="toggle-meta" id="meta-traffic">Fintraffic Kelikamerat 3D beacons</div>
+            </div>
+          </div>
+          <div class="switch"></div>
+        </div>
+
+        <div class="toggle-item active rose" id="tog-speed">
+          <div class="toggle-left">
+            <span class="dot rose"></span>
+            <div>
+              <div class="toggle-title">Speed Cameras (Peltipoliisit)</div>
+              <div class="toggle-meta" id="meta-speed">Fixed speed &amp; red-light</div>
+            </div>
+          </div>
+          <div class="switch"></div>
+        </div>
+
+        <div class="toggle-item active violet" id="tog-surv">
+          <div class="toggle-left">
+            <span class="dot violet"></span>
+            <div>
+              <div class="toggle-title">Traffic Surveillance</div>
+              <div class="toggle-meta" id="meta-surv">Road &amp; municipal cams</div>
+            </div>
+          </div>
+          <div class="switch"></div>
+        </div>
+
+        <div class="toggle-item active" id="tog-3d">
+          <div class="toggle-left">
+            <span class="dot cyan"></span>
+            <div>
+              <div class="toggle-title">3D Buildings &amp; Columns</div>
+              <div class="toggle-meta">Extruded 3D buildings &amp; tilted view</div>
+            </div>
+          </div>
+          <div class="switch"></div>
+        </div>
+
+        <div class="toggle-item" id="tog-cluster">
+          <div class="toggle-left">
+            <span class="dot green"></span>
+            <div>
+              <div class="toggle-title">Cluster Markers</div>
+              <div class="toggle-meta">WebGL Supercluster grouping</div>
+            </div>
+          </div>
+          <div class="switch"></div>
+        </div>
+
+        <div class="toggle-item amber" id="tog-heat">
+          <div class="toggle-left">
+            <span class="dot amber"></span>
+            <div>
+              <div class="toggle-title">Speed Cam Density Heatmap</div>
+              <div class="toggle-meta">GPU HeatmapLayer corridors</div>
+            </div>
+          </div>
+          <div class="switch"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Speed Limit Filter -->
+    <div>
+      <div class="section-label"><span>Speed Camera Limit (km/h)</span></div>
+      <div class="chip-row" id="speed-chips">
+        <button class="chip active" data-ms="all">All</button>
+        <button class="chip" data-ms="low">30–50</button>
+        <button class="chip" data-ms="60">60</button>
+        <button class="chip" data-ms="70">70</button>
+        <button class="chip" data-ms="80">80</button>
+        <button class="chip" data-ms="100">100</button>
+        <button class="chip" data-ms="unknown">Unknown</button>
+      </div>
+    </div>
+
+    <!-- Quick Jump Regions -->
+    <div>
+      <div class="section-label"><span>Quick Jump</span></div>
+      <div class="chip-row" id="region-chips">
+        <button class="chip region" data-lat="64.0" data-lon="25.8" data-z="5.2" data-pitch="30" data-bearing="0">All Finland</button>
+        <button class="chip region" data-lat="60.20" data-lon="24.94" data-z="11.2" data-pitch="48" data-bearing="10">Helsinki</button>
+        <button class="chip region" data-lat="61.50" data-lon="23.76" data-z="11.2" data-pitch="45" data-bearing="8">Tampere</button>
+        <button class="chip region" data-lat="60.45" data-lon="22.27" data-z="11.2" data-pitch="45" data-bearing="-8">Turku</button>
+        <button class="chip region" data-lat="65.01" data-lon="25.47" data-z="11.0" data-pitch="45" data-bearing="5">Oulu</button>
+        <button class="chip region" data-lat="62.24" data-lon="25.75" data-z="11.0" data-pitch="45" data-bearing="0">Jyväskylä</button>
+        <button class="chip region" data-lat="60.98" data-lon="25.66" data-z="11.0" data-pitch="45" data-bearing="0">Lahti</button>
+        <button class="chip region" data-lat="62.89" data-lon="27.68" data-z="11.0" data-pitch="45" data-bearing="0">Kuopio</button>
+        <button class="chip region" data-lat="61.06" data-lon="28.19" data-z="11.0" data-pitch="45" data-bearing="0">Lappeenranta</button>
+        <button class="chip region" data-lat="63.10" data-lon="21.62" data-z="11.0" data-pitch="45" data-bearing="0">Vaasa</button>
+        <button class="chip region" data-lat="66.50" data-lon="25.73" data-z="10.2" data-pitch="45" data-bearing="0">Rovaniemi</button>
+        <button class="chip region" data-lat="68.30" data-lon="26.50" data-z="6.8" data-pitch="35" data-bearing="0">Lapland</button>
+        <button class="chip region" data-lat="60.15" data-lon="20.05" data-z="9.8" data-pitch="40" data-bearing="0">Åland</button>
+      </div>
+    </div>
+
+    <!-- Basemap -->
+    <div>
+      <div class="section-label"><span>Vector Map Style</span></div>
+      <div class="chip-row" id="basemap-chips">
+        <button class="chip basemap active" data-bm="dark">Dark 3D</button>
+        <button class="chip basemap" data-bm="liberty">Liberty 3D</button>
+        <button class="chip basemap" data-bm="light">Light 3D</button>
+        <button class="chip basemap" data-bm="sat">Satellite</button>
+      </div>
+    </div>
+
+    <!-- Tools & Export -->
+    <div>
+      <div class="section-label"><span>Tools &amp; Export</span></div>
+      <div class="btn-row" style="margin-bottom:6px;">
+        <button class="btn primary" id="btn-sync">↻ Live Refresh</button>
+        <button class="btn" id="btn-scan">◎ Scan Center 15km</button>
+      </div>
+      <div class="btn-row-3">
+        <button class="btn" id="exp-geojson">GeoJSON</button>
+        <button class="btn" id="exp-csv">CSV</button>
+        <button class="btn" id="exp-gpx">GPX</button>
+      </div>
+    </div>
+  </div>
+</aside>
+
+<button id="toggle-sidebar" title="Toggle Sidebar">☰</button>
+
+<!-- Floating 3D Map Controls -->
+<div id="map-controls">
+  <button class="map-ctrl-btn active" id="ctrl-live" title="Toggle Live Camera Picture Overlays">◉</button>
+  <button class="map-ctrl-btn active" id="ctrl-3d" title="Toggle 3D Perspective Pitch">3D</button>
+  <button class="map-ctrl-btn" id="ctrl-compass" title="Reset North Bearing">
+    <span id="compass-arrow">▲</span>
+  </button>
+  <button class="map-ctrl-btn" id="ctrl-zoom-in" title="Zoom In">+</button>
+  <button class="map-ctrl-btn" id="ctrl-zoom-out" title="Zoom Out">−</button>
+</div>
+
+<aside id="inspector">
+  <div class="insp-header">
+    <div>
+      <div id="insp-badge" class="sb-badge" style="display:inline-block;margin-bottom:5px;">CAMERA</div>
+      <div id="insp-title" style="font-size:16px;font-weight:700;line-height:1.25;">Select a camera</div>
+      <div id="insp-sub" style="font-size:12px;color:var(--muted);margin-top:3px;"></div>
+    </div>
+    <button class="insp-close" id="insp-close" title="Close">×</button>
+  </div>
+  <div class="insp-body" id="insp-body"></div>
+</aside>
+
+<div class="hint-pill">Right-drag to tilt/rotate 3D · Right-click to scan 15 km · Click any live photo to inspect</div>
+<div id="toast"></div>
+
+<div id="lightbox">
+  <img id="lightbox-img" src="" alt="Full camera view" />
+  <div id="lightbox-cap"></div>
+</div>
+
+<script src="https://unpkg.com/maplibre-gl@5.1.0/dist/maplibre-gl.js"></script>
+<script src="https://unpkg.com/deck.gl@9.1.4/dist.min.js"></script>
+<script src="https://unpkg.com/supercluster@8.0.1/dist/supercluster.min.js"></script>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
