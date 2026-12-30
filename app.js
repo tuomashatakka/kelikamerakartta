@@ -1,13 +1,12 @@
 /* ============================================================================
- * Finland Traffic & Speed Cameras 3D Map
- * deck.gl WebGL + MapLibre GL 3D Buildings + Live Fintraffic Picture Overlays
+ * Kelikamerakartta — Minimal, Touch-First 3D Finland Traffic & Speed Cameras
+ * MapLibre GL + deck.gl WebGL + Live Fintraffic Picture Overlays
  * ============================================================================ */
 
 (() => {
   const BUNDLE = window.BUNDLE || { traffic: [], speed: [], surveillance: [] };
 
-  // Precompute deterministic priority for each traffic camera so live photo
-  // overlays remain rock-steady while panning and zooming (no flicker).
+  // Deterministic priority so live photo overlays stay rock-steady while panning
   function hashStr(s) {
     let h = 2166136261;
     for (let i = 0; i < s.length; i++) {
@@ -26,15 +25,14 @@
   }
   assignTrafficPriority(BUNDLE.traffic);
 
-  // Application State
+  const isCoarseDefault = window.matchMedia('(pointer: coarse)').matches;
+
   const state = {
     showLiveOverlay: true,
-    overlaySize: 'md', // 'sm' | 'md' | 'lg'
     showTraffic: true,
     showSpeed: true,
-    showSurv: true,
+    showSurv: false,
     enable3D: true,
-    cluster: false,
     heatmap: false,
     speedFilter: 'all',
     search: '',
@@ -43,20 +41,15 @@
     filteredTraffic: [],
     filteredSpeed: [],
     filteredSurv: [],
-    scanCenter: null, // { lat, lon, radiusKm }
+    scanCenter: null,
+    userLocation: null,
     selectedTrafficId: null,
     stationCache: {},
-    presetIndexById: {}, // cam.id -> currently shown preset idx on map overlay
-    picCacheTs: Date.now()
+    presetIndexById: {},
+    picCacheTs: Date.now(),
+    lastPointerType: isCoarseDefault ? 'touch' : 'mouse'
   };
 
-  const OVERLAY_PRESETS = {
-    sm: { w: 112, h: 70, stem: 14, padX: 10, padY: 10, maxCards: 30 },
-    md: { w: 146, h: 91, stem: 14, padX: 14, padY: 14, maxCards: 20 },
-    lg: { w: 192, h: 120, stem: 14, padX: 18, padY: 16, maxCards: 12 }
-  };
-
-  // Free Vector / Raster MapLibre Styles (zero API key required)
   const SATELLITE_STYLE = {
     version: 8,
     sources: {
@@ -64,7 +57,7 @@
         type: 'raster',
         tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
         tileSize: 256,
-        attribution: '© Esri, Maxar, Earthstar Geographics | Fintraffic Digitraffic (CC 4.0)'
+        attribution: '© Esri, Maxar | Fintraffic Digitraffic (CC 4.0)'
       }
     },
     layers: [{ id: 'esri-sat-layer', type: 'raster', source: 'esri-sat' }]
@@ -72,7 +65,6 @@
 
   const MAP_STYLES = {
     dark: 'https://tiles.openfreemap.org/styles/dark',
-    liberty: 'https://tiles.openfreemap.org/styles/liberty',
     light: 'https://tiles.openfreemap.org/styles/positron',
     sat: SATELLITE_STYLE
   };
@@ -84,7 +76,7 @@
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
   }
 
   function haversineKm(lat1, lon1, lat2, lon2) {
@@ -125,12 +117,19 @@
     };
   }
 
+  function getOverlayConfig() {
+    const w = window.innerWidth;
+    if (w <= 640) return { w: 118, h: 74, stem: 12, padX: 12, padY: 12, maxCards: 8, compact: true };
+    if (w <= 1024) return { w: 136, h: 85, stem: 12, padX: 14, padY: 14, maxCards: 12, compact: false };
+    return { w: 146, h: 91, stem: 12, padX: 14, padY: 14, maxCards: 18, compact: false };
+  }
+
   // ==========================================================================
-  // 1. Initialize MapLibre GL Map (3D tilted perspective like kartta-pysakointi)
+  // 1. Initialize MapLibre GL with full Touch Gestures
   // ==========================================================================
   const INITIAL_VIEW = {
-    center: [24.94, 60.215], // Helsinki metro
-    zoom: 10.6,
+    center: [24.94, 60.215],
+    zoom: window.innerWidth <= 640 ? 10.2 : 10.6,
     pitch: 46,
     bearing: 10
   };
@@ -146,10 +145,15 @@
     maxZoom: 18.5,
     maxPitch: 75,
     antialias: true,
-    attributionControl: true
+    attributionControl: true,
+    touchZoomRotate: true,
+    touchPitch: true,
+    dragPan: true,
+    dragRotate: true,
+    doubleClickZoom: true,
+    scrollZoom: true
   });
 
-  // Add 3D extruded buildings (inspired directly by kartta-pysakointi/src/RootView.js)
   function sync3DBuildings() {
     if (!map.isStyleLoaded()) return;
     const style = map.getStyle();
@@ -204,22 +208,11 @@
   }
 
   // ==========================================================================
-  // 2. deck.gl LightingEffect + MapboxOverlay (kartta-pysakointi architecture)
+  // 2. deck.gl LightingEffect + Touch-Adaptive MapboxOverlay
   // ==========================================================================
-  const ambientLight = new deck.AmbientLight({
-    color: [255, 255, 255],
-    intensity: 1.15
-  });
-  const pointLight1 = new deck.PointLight({
-    color: [160, 235, 255],
-    intensity: 0.9,
-    position: [24.94, 60.20, 80000]
-  });
-  const pointLight2 = new deck.PointLight({
-    color: [255, 190, 220],
-    intensity: 0.75,
-    position: [25.5, 65.0, 90000]
-  });
+  const ambientLight = new deck.AmbientLight({ color: [255, 255, 255], intensity: 1.15 });
+  const pointLight1 = new deck.PointLight({ color: [160, 235, 255], intensity: 0.9, position: [24.94, 60.20, 80000] });
+  const pointLight2 = new deck.PointLight({ color: [255, 190, 220], intensity: 0.75, position: [25.5, 65.0, 90000] });
   const lightingEffect = new deck.LightingEffect({ ambientLight, pointLight1, pointLight2 });
 
   const columnMaterial = {
@@ -229,107 +222,90 @@
     specularColor: [51, 51, 51]
   };
 
+  let currentPickingRadius = isCoarseDefault ? 20 : 8;
   const deckOverlay = new deck.MapboxOverlay({
     interleaved: false,
+    pickingRadius: currentPickingRadius,
     effects: [lightingEffect],
     layers: []
   });
   map.addControl(deckOverlay);
 
-  // ==========================================================================
-  // 3. Supercluster Indices (for WebGL Cluster Markers mode)
-  // ==========================================================================
-  let scTraffic = null;
-  let scSpeed = null;
-  let scSurv = null;
-
-  function buildSupercluster(items, kind) {
-    const sc = new Supercluster({ radius: 48, maxZoom: 13 });
-    sc.load(items.map(item => ({
-      type: 'Feature',
-      geometry: { type: 'Point', coordinates: [item.lon, item.lat] },
-      properties: { kind, item }
-    })));
-    return sc;
-  }
-
-  function queryClusterFeatures(sc) {
-    if (!sc) return [];
-    const b = map.getBounds();
-    const bbox = [
-      Math.max(-180, b.getWest() - 1),
-      Math.max(-85, b.getSouth() - 1),
-      Math.min(180, b.getEast() + 1),
-      Math.min(85, b.getNorth() + 1)
-    ];
-    return sc.getClusters(bbox, Math.floor(map.getZoom()));
+  function setPointerMode(pointerType) {
+    if (!pointerType) return;
+    state.lastPointerType = pointerType;
+    const desired = pointerType === 'touch' ? 20 : 8;
+    if (desired !== currentPickingRadius) {
+      currentPickingRadius = desired;
+      deckOverlay.setProps({ pickingRadius: desired });
+    }
+    if (pointerType === 'touch') {
+      tooltipEl.classList.remove('show');
+      clearHoveredCard();
+    }
   }
 
   // ==========================================================================
-  // 4. deck.gl Hover Tooltip & Click Picking
+  // 3. Desktop Hover Tooltip & Deck Picking
   // ==========================================================================
   const tooltipEl = document.getElementById('deck-tooltip');
+  let hoveredCardEntry = null;
+  let lastCardTapTs = 0;
+  let lastDeckClickTs = 0;
+
+  function clearHoveredCard() {
+    if (hoveredCardEntry) {
+      hoveredCardEntry.el.classList.remove('hovered');
+      hoveredCardEntry = null;
+    }
+  }
 
   function updateTooltip(info) {
-    if (!info || !info.object) {
+    if (state.lastPointerType === 'touch' || hoveredCardEntry || !info || !info.object) {
       tooltipEl.classList.remove('show');
-      map.getCanvas().style.cursor = '';
+      if (!hoveredCardEntry) map.getCanvas().style.cursor = '';
       return;
     }
 
     map.getCanvas().style.cursor = 'pointer';
-    const obj = info.object;
+    const cam = info.object;
+    const layerId = info.layer?.id || '';
+    const kind = layerId.includes('traffic') ? 'traffic' : layerId.includes('speed') ? 'speed' : 'surv';
     let html = '';
 
-    // Clustered Supercluster feature
-    if (obj.properties && obj.properties.cluster) {
-      const count = obj.properties.point_count_abbreviated || obj.properties.point_count;
-      const layerId = info.layer?.id || '';
-      const color = layerId.includes('traffic') ? 'var(--cyan)' : layerId.includes('speed') ? 'var(--rose)' : 'var(--violet)';
-      const label = layerId.includes('traffic') ? 'Traffic Camera Cluster' : layerId.includes('speed') ? 'Speed Camera Cluster' : 'Surveillance Cluster';
+    if (kind === 'traffic') {
+      const pid = cam.p && cam.p[state.presetIndexById[cam.id] || 0];
+      const imgUrl = pid ? `https://weathercam.digitraffic.fi/${esc(pid)}.jpg?t=${state.picCacheTs}` : '';
       html = `
-        <div class="tt-tag" style="color:${color};">${label}</div>
-        <div class="tt-title">${count} cameras</div>
-        <div class="tt-sub">Click to zoom in</div>
+        <div class="tt-tag" style="color:var(--cyan);">Kelikamera · ${esc(cam.r || cam.id)}</div>
+        <div class="tt-title">${esc(formatCamShortName(cam))}</div>
+        <div class="tt-sub">${esc(cam.city || 'Finland')} · ${(cam.p || []).length} views</div>
+        ${imgUrl ? `<img class="tt-thumb" src="${imgUrl}" alt="${esc(cam.n)}" />` : ''}
+      `;
+    } else if (kind === 'speed') {
+      const isRed = cam.t === 'speed_redlight' || cam.t === 'redlight';
+      html = `
+        <div class="tt-tag" style="color:${isRed ? 'var(--amber)' : 'var(--rose)'};">${isRed ? 'Speed + Red-Light' : 'Speed Camera'}</div>
+        <div class="tt-title">${cam.ms ? `${esc(cam.ms)} km/h` : 'Speed Camera'}${cam.r ? ' · ' + esc(cam.r) : ''}</div>
+        <div class="tt-sub">${esc(cam.near || cam.city || 'Finland')}</div>
       `;
     } else {
-      const cam = obj.properties ? obj.properties.item : obj;
-      const kind = obj.properties ? obj.properties.kind : (info.layer?.id.includes('traffic') ? 'traffic' : info.layer?.id.includes('speed') ? 'speed' : 'surv');
-
-      if (kind === 'traffic') {
-        const pid = cam.p && cam.p[state.presetIndexById[cam.id] || 0];
-        const imgUrl = pid ? `https://weathercam.digitraffic.fi/${esc(pid)}.jpg?t=${state.picCacheTs}` : '';
-        html = `
-          <div class="tt-tag" style="color:var(--cyan);">Fintraffic Kelikamera · ${esc(cam.r || cam.id)}</div>
-          <div class="tt-title">${esc(formatCamShortName(cam))}</div>
-          <div class="tt-sub">${esc(cam.city || 'Finland')} · ${(cam.p || []).length} live feeds · Click to inspect</div>
-          ${imgUrl ? `<img class="tt-thumb" src="${imgUrl}" alt="${esc(cam.n)}" />` : ''}
-        `;
-      } else if (kind === 'speed') {
-        const isRed = cam.t === 'speed_redlight' || cam.t === 'redlight';
-        html = `
-          <div class="tt-tag" style="color:${isRed ? 'var(--amber)' : 'var(--rose)'};">${isRed ? 'Speed + Red-Light Camera' : 'Speed Camera · Peltipoliisi'}</div>
-          <div class="tt-title">${cam.ms ? `${esc(cam.ms)} km/h` : 'Speed Camera'}${cam.r ? ' · ' + esc(cam.r) : ''}</div>
-          <div class="tt-sub">${esc(cam.near || cam.city || 'Finland')}${cam.dir ? ' · ' + esc(cam.dir) : ''}</div>
-        `;
-      } else {
-        html = `
-          <div class="tt-tag" style="color:var(--violet);">Traffic Surveillance</div>
-          <div class="tt-title">${esc(cam.n || 'Surveillance Camera')}</div>
-          <div class="tt-sub">${esc(cam.city || 'Finland')}</div>
-        `;
-      }
+      html = `
+        <div class="tt-tag" style="color:var(--violet);">Surveillance</div>
+        <div class="tt-title">${esc(cam.n || 'Camera')}</div>
+        <div class="tt-sub">${esc(cam.city || 'Finland')}</div>
+      `;
     }
 
     tooltipEl.innerHTML = html;
     tooltipEl.classList.add('show');
 
     const pad = 16;
-    const tw = tooltipEl.offsetWidth || 240;
-    const th = tooltipEl.offsetHeight || 100;
-    let tx = info.x + 18;
+    const tw = tooltipEl.offsetWidth || 230;
+    const th = tooltipEl.offsetHeight || 90;
+    let tx = info.x + 16;
     let ty = info.y - 16;
-    if (tx + tw > window.innerWidth - pad) tx = info.x - tw - 18;
+    if (tx + tw > window.innerWidth - pad) tx = info.x - tw - 16;
     if (ty + th > window.innerHeight - pad) ty = window.innerHeight - th - pad;
     if (ty < pad) ty = pad;
     tooltipEl.style.left = `${tx}px`;
@@ -337,32 +313,26 @@
   }
 
   function handleDeckClick(info) {
+    if (performance.now() - lastCardTapTs < 350) return;
     if (!info || !info.object) return;
-    const obj = info.object;
+    lastDeckClickTs = performance.now();
+    closeTopPanels();
+
+    const cam = info.object;
     const layerId = info.layer?.id || '';
-
-    if (obj.properties && obj.properties.cluster) {
-      const sc = layerId.includes('traffic') ? scTraffic : layerId.includes('speed') ? scSpeed : scSurv;
-      const expZoom = sc ? Math.min(sc.getClusterExpansionZoom(obj.properties.cluster_id), 15) : map.getZoom() + 2;
-      map.flyTo({ center: obj.geometry.coordinates, zoom: expZoom, duration: 650 });
-      return;
-    }
-
-    const cam = obj.properties ? obj.properties.item : obj;
-    const kind = obj.properties ? obj.properties.kind : (layerId.includes('traffic') ? 'traffic' : layerId.includes('speed') ? 'speed' : 'surv');
-    if (kind === 'traffic') openTrafficInspector(cam);
-    else if (kind === 'speed') openSpeedInspector(cam);
-    else openSurvInspector(cam);
+    const kind = layerId.includes('traffic') ? 'traffic' : layerId.includes('speed') ? 'speed' : 'surv';
+    if (kind === 'traffic') openTrafficSheet(cam);
+    else if (kind === 'speed') openSpeedSheet(cam);
+    else openSurvSheet(cam);
   }
 
   // ==========================================================================
-  // 5. Build & Update deck.gl WebGL Layers
+  // 4. deck.gl WebGL Layers
   // ==========================================================================
   function updateDeckLayers() {
     const layers = [];
     const zoom = map.getZoom();
 
-    // 1. Speed Camera Density Heatmap (WebGL GPU HeatmapLayer)
     if (state.heatmap && state.filteredSpeed.length) {
       layers.push(new deck.HeatmapLayer({
         id: 'speed-heatmap',
@@ -383,7 +353,6 @@
       }));
     }
 
-    // 2. Radius Scan Circle (15 km radar)
     if (state.scanCenter) {
       const circleGeo = makeCircleGeoJSON(state.scanCenter.lon, state.scanCenter.lat, state.scanCenter.radiusKm);
       layers.push(new deck.GeoJsonLayer({
@@ -399,182 +368,99 @@
       }));
     }
 
-    // 3. Traffic / Weather Cameras (3D Columns + Glowing Beacons / Clusters)
     if (state.showTraffic && state.filteredTraffic.length) {
-      if (state.cluster) {
-        const feats = queryClusterFeatures(scTraffic);
-        layers.push(new deck.ScatterplotLayer({
-          id: 'traffic-clusters',
-          data: feats,
-          pickable: true,
-          billboard: true,
-          stroked: true,
-          filled: true,
-          radiusUnits: 'pixels',
-          getPosition: d => d.geometry.coordinates,
-          getRadius: d => d.properties.cluster ? Math.min(25, 13 + Math.log2(d.properties.point_count) * 2.2) : 7,
-          getFillColor: d => d.properties.cluster ? [8, 32, 46, 220] : [0, 229, 255, 200],
-          getLineColor: [0, 229, 255, 255],
-          getLineWidth: 2.2,
-          lineWidthUnits: 'pixels',
-          onHover: updateTooltip,
-          onClick: handleDeckClick
-        }));
-        layers.push(new deck.TextLayer({
-          id: 'traffic-cluster-labels',
-          data: feats.filter(d => d.properties.cluster),
-          billboard: true,
-          getPosition: d => d.geometry.coordinates,
-          getText: d => String(d.properties.point_count_abbreviated),
-          getSize: 12,
-          getColor: [236, 252, 255, 255],
-          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-          fontWeight: 700,
-          pickable: false
-        }));
-      } else {
-        if (state.enable3D) {
-          layers.push(new deck.ColumnLayer({
-            id: 'traffic-columns-3d',
-            data: state.filteredTraffic,
-            diskResolution: 10,
-            radius: Math.max(24, Math.min(220, 420 / Math.pow(1.32, zoom - 6))),
-            extruded: true,
-            pickable: true,
-            material: columnMaterial,
-            elevationScale: zoom < 8 ? 6 : 1.8,
-            getPosition: d => [d.lon, d.lat],
-            getElevation: d => 45 + Math.min((d.p ? d.p.length : 1), 6) * 28,
-            getFillColor: d => d.id === state.selectedTrafficId ? [0, 230, 118, 220] : [0, 229, 255, 145],
-            onHover: updateTooltip,
-            onClick: handleDeckClick,
-            updateTriggers: {
-              getFillColor: [state.selectedTrafficId]
-            }
-          }));
-        }
-        layers.push(new deck.ScatterplotLayer({
-          id: 'traffic-pins',
+      if (state.enable3D) {
+        layers.push(new deck.ColumnLayer({
+          id: 'traffic-columns-3d',
           data: state.filteredTraffic,
+          diskResolution: 10,
+          radius: Math.max(24, Math.min(220, 420 / Math.pow(1.32, zoom - 6))),
+          extruded: true,
           pickable: true,
-          stroked: true,
-          filled: true,
-          radiusUnits: 'pixels',
+          material: columnMaterial,
+          elevationScale: zoom < 8 ? 6 : 1.8,
           getPosition: d => [d.lon, d.lat],
-          getRadius: d => d.id === state.selectedTrafficId ? 10 : (zoom >= 10 ? 7.5 : 5.5),
-          getFillColor: d => d.id === state.selectedTrafficId ? [0, 230, 118, 220] : [0, 229, 255, 110],
-          getLineColor: d => d.id === state.selectedTrafficId ? [255, 255, 255, 255] : [0, 229, 255, 250],
-          getLineWidth: 2,
-          lineWidthUnits: 'pixels',
+          getElevation: d => 45 + Math.min((d.p ? d.p.length : 1), 6) * 28,
+          getFillColor: d => d.id === state.selectedTrafficId ? [0, 230, 118, 220] : [0, 229, 255, 145],
           onHover: updateTooltip,
           onClick: handleDeckClick,
-          updateTriggers: {
-            getRadius: [state.selectedTrafficId, zoom >= 10],
-            getFillColor: [state.selectedTrafficId],
-            getLineColor: [state.selectedTrafficId]
-          }
+          updateTriggers: { getFillColor: [state.selectedTrafficId] }
         }));
       }
-    }
-
-    // 4. Speed Cameras / Peltipoliisit
-    if (state.showSpeed && state.filteredSpeed.length) {
-      if (state.cluster) {
-        const feats = queryClusterFeatures(scSpeed);
-        layers.push(new deck.ScatterplotLayer({
-          id: 'speed-clusters',
-          data: feats,
-          pickable: true,
-          billboard: true,
-          stroked: true,
-          filled: true,
-          radiusUnits: 'pixels',
-          getPosition: d => d.geometry.coordinates,
-          getRadius: d => d.properties.cluster ? Math.min(25, 13 + Math.log2(d.properties.point_count) * 2.2) : (d.properties.item.ms ? 10.5 : 6.5),
-          getFillColor: d => {
-            if (d.properties.cluster) return [52, 10, 26, 225];
-            const c = d.properties.item;
-            if (c.ms) return [255, 213, 0, 250];
-            return (c.t === 'speed_redlight' || c.t === 'redlight') ? [255, 179, 0, 210] : [26, 9, 16, 225];
-          },
-          getLineColor: d => {
-            if (d.properties.cluster) return [255, 46, 99, 255];
-            const c = d.properties.item;
-            return (c.t === 'speed_redlight' || c.t === 'redlight') ? [255, 179, 0, 255] : [225, 29, 72, 255];
-          },
-          getLineWidth: 2.3,
-          lineWidthUnits: 'pixels',
-          onHover: updateTooltip,
-          onClick: handleDeckClick
-        }));
-        layers.push(new deck.TextLayer({
-          id: 'speed-cluster-labels',
-          data: feats.filter(d => d.properties.cluster || (zoom >= 9 && d.properties.item?.ms)),
-          billboard: true,
-          getPosition: d => d.geometry.coordinates,
-          getText: d => d.properties.cluster ? String(d.properties.point_count_abbreviated) : String(d.properties.item.ms),
-          getSize: d => d.properties.cluster ? 12 : 9.5,
-          getColor: d => d.properties.cluster ? [255, 234, 240, 255] : [17, 17, 17, 255],
-          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-          fontWeight: 800,
-          pickable: false
-        }));
-      } else {
-        layers.push(new deck.ScatterplotLayer({
-          id: 'speed-pins',
-          data: state.filteredSpeed,
-          pickable: true,
-          billboard: true,
-          stroked: true,
-          filled: true,
-          radiusUnits: 'pixels',
-          getPosition: d => [d.lon, d.lat],
-          getRadius: d => d.ms ? (zoom >= 9.5 ? 11.5 : 6.5) : 5.5,
-          getFillColor: d => {
-            if (d.ms) return [255, 213, 0, 248];
-            if (d.t === 'speed_redlight' || d.t === 'redlight') return [255, 179, 0, 190];
-            return [26, 9, 16, 225];
-          },
-          getLineColor: d => (d.t === 'speed_redlight' || d.t === 'redlight') ? [255, 179, 0, 255] : [225, 29, 72, 255],
-          getLineWidth: d => d.ms ? 2.5 : 1.8,
-          lineWidthUnits: 'pixels',
-          onHover: updateTooltip,
-          onClick: handleDeckClick,
-          updateTriggers: {
-            getRadius: [zoom >= 9.5]
-          }
-        }));
-        if (zoom >= 9.5) {
-          layers.push(new deck.TextLayer({
-            id: 'speed-limit-labels',
-            data: state.filteredSpeed.filter(d => !!d.ms),
-            billboard: true,
-            getPosition: d => [d.lon, d.lat],
-            getText: d => String(d.ms),
-            getSize: 10,
-            getColor: [15, 15, 20, 255],
-            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-            fontWeight: 800,
-            pickable: false
-          }));
-        }
-      }
-    }
-
-    // 5. Traffic Surveillance Cameras
-    if (state.showSurv && state.filteredSurv.length) {
-      const data = state.cluster ? queryClusterFeatures(scSurv) : state.filteredSurv;
       layers.push(new deck.ScatterplotLayer({
-        id: 'surv-pins',
-        data,
+        id: 'traffic-pins',
+        data: state.filteredTraffic,
+        pickable: true,
+        stroked: true,
+        filled: true,
+        radiusUnits: 'pixels',
+        getPosition: d => [d.lon, d.lat],
+        getRadius: d => d.id === state.selectedTrafficId ? 10 : (zoom >= 10 ? 7.5 : 5.5),
+        getFillColor: d => d.id === state.selectedTrafficId ? [0, 230, 118, 220] : [0, 229, 255, 120],
+        getLineColor: d => d.id === state.selectedTrafficId ? [255, 255, 255, 255] : [0, 229, 255, 250],
+        getLineWidth: 2,
+        lineWidthUnits: 'pixels',
+        onHover: updateTooltip,
+        onClick: handleDeckClick,
+        updateTriggers: {
+          getRadius: [state.selectedTrafficId, zoom >= 10],
+          getFillColor: [state.selectedTrafficId],
+          getLineColor: [state.selectedTrafficId]
+        }
+      }));
+    }
+
+    if (state.showSpeed && state.filteredSpeed.length) {
+      layers.push(new deck.ScatterplotLayer({
+        id: 'speed-pins',
+        data: state.filteredSpeed,
         pickable: true,
         billboard: true,
         stroked: true,
         filled: true,
         radiusUnits: 'pixels',
-        getPosition: d => d.geometry ? d.geometry.coordinates : [d.lon, d.lat],
-        getRadius: d => d.properties?.cluster ? 14 : 6,
-        getFillColor: [64, 34, 118, 210],
+        getPosition: d => [d.lon, d.lat],
+        getRadius: d => d.ms ? (zoom >= 9.5 ? 11.5 : 6.5) : 5.5,
+        getFillColor: d => {
+          if (d.ms) return [255, 213, 0, 248];
+          if (d.t === 'speed_redlight' || d.t === 'redlight') return [255, 179, 0, 190];
+          return [26, 9, 16, 225];
+        },
+        getLineColor: d => (d.t === 'speed_redlight' || d.t === 'redlight') ? [255, 179, 0, 255] : [225, 29, 72, 255],
+        getLineWidth: d => d.ms ? 2.5 : 1.8,
+        lineWidthUnits: 'pixels',
+        onHover: updateTooltip,
+        onClick: handleDeckClick,
+        updateTriggers: { getRadius: [zoom >= 9.5] }
+      }));
+      if (zoom >= 9.5) {
+        layers.push(new deck.TextLayer({
+          id: 'speed-limit-labels',
+          data: state.filteredSpeed.filter(d => !!d.ms),
+          billboard: true,
+          getPosition: d => [d.lon, d.lat],
+          getText: d => String(d.ms),
+          getSize: 10,
+          getColor: [15, 15, 20, 255],
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+          fontWeight: 800,
+          pickable: false
+        }));
+      }
+    }
+
+    if (state.showSurv && state.filteredSurv.length) {
+      layers.push(new deck.ScatterplotLayer({
+        id: 'surv-pins',
+        data: state.filteredSurv,
+        pickable: true,
+        billboard: true,
+        stroked: true,
+        filled: true,
+        radiusUnits: 'pixels',
+        getPosition: d => [d.lon, d.lat],
+        getRadius: 6.5,
+        getFillColor: [64, 34, 118, 215],
         getLineColor: [179, 136, 255, 255],
         getLineWidth: 2,
         lineWidthUnits: 'pixels',
@@ -583,17 +469,47 @@
       }));
     }
 
+    if (state.userLocation) {
+      const loc = [state.userLocation];
+      layers.push(new deck.ScatterplotLayer({
+        id: 'user-location-halo',
+        data: loc,
+        billboard: true,
+        filled: true,
+        stroked: false,
+        radiusUnits: 'pixels',
+        getPosition: d => [d.lon, d.lat],
+        getRadius: 20,
+        getFillColor: [0, 174, 255, 55],
+        pickable: false
+      }));
+      layers.push(new deck.ScatterplotLayer({
+        id: 'user-location-dot',
+        data: loc,
+        billboard: true,
+        filled: true,
+        stroked: true,
+        radiusUnits: 'pixels',
+        getPosition: d => [d.lon, d.lat],
+        getRadius: 7.5,
+        getFillColor: [0, 174, 255, 255],
+        getLineColor: [255, 255, 255, 255],
+        getLineWidth: 3,
+        lineWidthUnits: 'pixels',
+        pickable: false
+      }));
+    }
+
     deckOverlay.setProps({ layers });
   }
 
   // ==========================================================================
-  // 6. Live Traffic / Weather Camera Picture Overlay Engine
-  //    Projects live Digitraffic JPEGs directly onto the 3D map with stable
-  //    screen-space decluttering & zero-flicker DOM pooling.
+  // 5. Non-Blocking Live Camera Picture Overlay Engine
+  //    Cards use pointer-events: none so 1-finger pan, 2-finger pinch/rotate/tilt
+  //    and mouse wheel work seamlessly right over every photo card!
   // ==========================================================================
   const overlayLayerEl = document.getElementById('cam-overlay-layer');
-  const overlayCountEl = document.getElementById('overlay-count');
-  const activeCardNodes = new Map(); // cam.id -> { el, img, cam, presetIdx, ts }
+  const activeCardNodes = new Map(); // cam.id -> { el, inner, img, counterEl, cam, ts, compact }
   let overlayRaf = null;
 
   function scheduleOverlaySync() {
@@ -605,16 +521,14 @@
   }
 
   function clearAllOverlayCards() {
-    for (const entry of activeCardNodes.values()) {
-      entry.el.remove();
-    }
+    clearHoveredCard();
+    for (const entry of activeCardNodes.values()) entry.el.remove();
     activeCardNodes.clear();
-    overlayCountEl.textContent = '0 shown';
   }
 
   function createLiveCamCard(cam, cfg) {
     const el = document.createElement('div');
-    el.className = `live-cam-card size-${state.overlaySize}`;
+    el.className = `live-cam-card${cfg.compact ? ' compact' : ''}`;
     el.dataset.id = cam.id;
 
     const presets = cam.p || [];
@@ -629,48 +543,51 @@
           <img alt="${esc(cam.n)}" loading="eager" decoding="async" />
           <div class="live-cam-top">
             <span class="live-pill"><span class="live-dot"></span>${esc(roadTag)}</span>
-            ${presets.length > 1 ? `
-              <span class="preset-nav" title="Switch camera view">
-                <button class="preset-nav-btn" data-dir="-1" type="button">‹</button>
-                <span class="preset-counter">${idx + 1}/${presets.length}</span>
-                <button class="preset-nav-btn" data-dir="1" type="button">›</button>
-              </span>` : ''}
+            ${presets.length > 1 ? `<span class="preset-pill">${idx + 1}/${presets.length} ↻</span>` : ''}
           </div>
-          <div class="live-cam-cap" title="${esc(cam.n)}">${esc(shortName)}</div>
+          <div class="live-cam-cap">${esc(shortName)}</div>
         </div>
       </div>
       <div class="live-cam-stem"></div>
     `;
 
+    const inner = el.querySelector('.live-cam-inner');
     const img = el.querySelector('img');
+    const counterEl = el.querySelector('.preset-pill');
     img.addEventListener('load', () => img.classList.add('loaded'));
     img.addEventListener('error', () => { img.style.opacity = '0.25'; });
     img.src = `https://weathercam.digitraffic.fi/${pid}.jpg?t=${state.picCacheTs}`;
 
-    // Preset angle switcher right on the map card
-    el.querySelectorAll('.preset-nav-btn').forEach(btn => {
-      btn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        const dir = parseInt(btn.dataset.dir, 10);
-        const cur = state.presetIndexById[cam.id] || 0;
-        const next = (cur + dir + presets.length) % presets.length;
-        state.presetIndexById[cam.id] = next;
-        const nextPid = presets[next];
-        const counter = el.querySelector('.preset-counter');
-        if (counter) counter.textContent = `${next + 1}/${presets.length}`;
-        img.classList.remove('loaded');
-        img.src = `https://weathercam.digitraffic.fi/${nextPid}.jpg?t=${state.picCacheTs}`;
-      });
-    });
-
-    // Click card -> open full Inspector drawer
-    el.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      openTrafficInspector(cam);
-    });
-
     overlayLayerEl.appendChild(el);
-    return { el, img, cam, presetIdx: idx, ts: state.picCacheTs, size: state.overlaySize };
+    return { el, inner, img, counterEl, cam, ts: state.picCacheTs, compact: cfg.compact, zIndex: 50 };
+  }
+
+  function cycleCardPreset(entry, dir = 1) {
+    const presets = entry.cam.p || [];
+    if (presets.length <= 1) return;
+    const cur = state.presetIndexById[entry.cam.id] || 0;
+    const next = (cur + dir + presets.length) % presets.length;
+    state.presetIndexById[entry.cam.id] = next;
+    const nextPid = presets[next];
+    if (entry.counterEl) entry.counterEl.textContent = `${next + 1}/${presets.length} ↻`;
+    entry.img.classList.remove('loaded');
+    entry.img.src = `https://weathercam.digitraffic.fi/${nextPid}.jpg?t=${state.picCacheTs}`;
+    entry.el.classList.add('pulse');
+    setTimeout(() => entry.el.classList.remove('pulse'), 180);
+  }
+
+  function hitTestLiveCard(clientX, clientY) {
+    if (!activeCardNodes.size) return null;
+    const sorted = Array.from(activeCardNodes.values()).sort((a, b) => b.zIndex - a.zIndex);
+    for (const entry of sorted) {
+      const r = entry.inner.getBoundingClientRect();
+      if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+        const hasMulti = (entry.cam.p?.length || 0) > 1;
+        const hitPreset = hasMulti && clientX >= r.right - 46 && clientY <= r.top + 42;
+        return { entry, hitPreset };
+      }
+    }
+    return null;
   }
 
   function syncLiveCamOverlays() {
@@ -679,17 +596,34 @@
       return;
     }
 
-    const cfg = OVERLAY_PRESETS[state.overlaySize] || OVERLAY_PRESETS.md;
+    const cfg = getOverlayConfig();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
 
-    // Respect open sidebars so floating cam cards never hide awkwardly behind panels
-    const sbCollapsed = document.getElementById('sidebar').classList.contains('collapsed');
-    const inspOpen = document.getElementById('inspector').classList.contains('open');
-    const safeLeft = (!sbCollapsed && vw > 760) ? 386 : 16;
-    const safeRight = (inspOpen && vw > 760) ? vw - 426 : vw - 16;
-    const safeTop = 16;
-    const safeBottom = vh - 26;
+    // Treat actual visible UI panels as exclusion obstacles so photo cards
+    // fill all free map space (e.g. top-right on desktop) without ever colliding
+    const placedRects = [];
+    const addObstacle = (el, pad = 8) => {
+      if (!el || el.hidden) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        placedRects.push({
+          left: r.left - pad,
+          right: r.right + pad,
+          top: r.top - pad,
+          bottom: r.bottom + pad
+        });
+      }
+    };
+    addObstacle(document.getElementById('topbar'), 10);
+    addObstacle(document.getElementById('map-controls'), 10);
+    const sheetEl = document.getElementById('sheet');
+    if (sheetEl.classList.contains('open')) addObstacle(sheetEl, 10);
+
+    const safeLeft = 10;
+    const safeRight = vw - 10;
+    const safeTop = 10;
+    const safeBottom = vh - 16;
 
     const bounds = map.getBounds();
     const minLon = bounds.getWest() - 0.15;
@@ -697,32 +631,24 @@
     const minLat = bounds.getSouth() - 0.10;
     const maxLat = bounds.getNorth() + 0.10;
 
-    // Collect candidates inside viewport
     const candidates = [];
     for (const c of state.filteredTraffic) {
       if (!c.p || !c.p.length) continue;
       if (c.lon < minLon || c.lon > maxLon || c.lat < minLat || c.lat > maxLat) continue;
       const pt = map.project([c.lon, c.lat]);
       if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
-      // Check visible card anchor bounds
       const cardLeft = pt.x - cfg.w / 2;
       const cardRight = pt.x + cfg.w / 2;
       const cardTop = pt.y - cfg.h - cfg.stem;
       const cardBottom = pt.y;
-      if (cardRight < safeLeft || cardLeft > safeRight || cardBottom < safeTop || cardTop > safeBottom) continue;
-      // Ensure card stays mostly inside clear map area
-      if (pt.x < safeLeft + cfg.w * 0.35 || pt.x > safeRight - cfg.w * 0.35) continue;
-      if (cardTop < safeTop) continue;
+      if (cardLeft < safeLeft || cardRight > safeRight || cardTop < safeTop || cardBottom > safeBottom) continue;
 
       const prio = (c.id === state.selectedTrafficId) ? 1e7 : (c._prio || 0);
       candidates.push({ c, x: pt.x, y: pt.y, prio });
     }
 
-    // Deterministic priority sort (selected first, then major roads & multi-preset cams)
     candidates.sort((a, b) => b.prio - a.prio);
 
-    // Greedy screen-space collision avoidance
-    const placedRects = [];
     const chosen = [];
     const halfW = cfg.w / 2 + cfg.padX / 2;
     const fullH = cfg.h + cfg.stem + cfg.padY;
@@ -748,11 +674,10 @@
       }
     }
 
-    // Reconcile DOM nodes without flickering
     const chosenIds = new Set(chosen.map(item => item.c.id));
-
     for (const [id, entry] of activeCardNodes.entries()) {
       if (!chosenIds.has(id)) {
+        if (hoveredCardEntry === entry) hoveredCardEntry = null;
         entry.el.remove();
         activeCardNodes.delete(id);
       }
@@ -765,34 +690,204 @@
         entry = createLiveCamCard(c, cfg);
         activeCardNodes.set(c.id, entry);
       } else {
-        if (entry.size !== state.overlaySize) {
-          entry.el.className = `live-cam-card size-${state.overlaySize}`;
-          entry.size = state.overlaySize;
+        if (entry.compact !== cfg.compact) {
+          entry.el.classList.toggle('compact', cfg.compact);
+          entry.compact = cfg.compact;
         }
+        const idx = state.presetIndexById[c.id] || 0;
+        const pid = c.p[idx] || c.p[0];
         if (entry.ts !== state.picCacheTs) {
-          const idx = state.presetIndexById[c.id] || 0;
-          const pid = c.p[idx] || c.p[0];
           entry.img.src = `https://weathercam.digitraffic.fi/${pid}.jpg?t=${state.picCacheTs}`;
           entry.ts = state.picCacheTs;
         }
+        if (entry.counterEl) {
+          entry.counterEl.textContent = `${idx + 1}/${c.p.length} ↻`;
+        }
       }
-      entry.el.classList.toggle('selected', c.id === state.selectedTrafficId);
-      // Depth-sort by screen Y so lower (closer in 3D perspective) cards layer cleanly in front
-      entry.el.style.zIndex = c.id === state.selectedTrafficId ? '750' : String(Math.round(50 + y * 0.25));
+      const isSelected = c.id === state.selectedTrafficId;
+      entry.el.classList.toggle('selected', isSelected);
+      entry.zIndex = isSelected ? 750 : Math.round(50 + y * 0.25);
+      entry.el.style.zIndex = String(entry.zIndex);
       entry.el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -100%)`;
     }
-
-    overlayCountEl.textContent = `${chosen.length} shown`;
   }
 
   // ==========================================================================
-  // 7. Filtering & Layer Rebuild
+  // 6. Unified Pointer/Touch Map Controller
+  //    - Clean tap hit-testing on photo cards (never steals pan/pinch/tilt!)
+  //    - Long-press (touch) & right-click (desktop) for 15 km nearby scan
+  //    - Mouse-only hover zoom on live photo cards
+  // ==========================================================================
+  const mapEl = document.getElementById('map');
+  const longPressRing = document.getElementById('longpress-ring');
+  const activePointers = new Map();
+  let tapState = null;
+  let longPressDelayTimer = null;
+  let longPressFireTimer = null;
+
+  function cancelLongPress() {
+    clearTimeout(longPressDelayTimer);
+    clearTimeout(longPressFireTimer);
+    longPressDelayTimer = null;
+    longPressFireTimer = null;
+    longPressRing.classList.remove('charging');
+  }
+
+  mapEl.addEventListener('pointerdown', (e) => {
+    setPointerMode(e.pointerType);
+    clearHoveredCard();
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointers.size > 1) {
+      if (tapState) tapState.multi = true;
+      cancelLongPress();
+      return;
+    }
+
+    if (e.button === 2) return; // right-click handled separately
+
+    const cardHit = hitTestLiveCard(e.clientX, e.clientY);
+    tapState = {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      t: performance.now(),
+      type: e.pointerType,
+      moved: false,
+      multi: false,
+      longPressFired: false
+    };
+
+    // Touch long-press on map -> 15 km nearby scan
+    if (e.pointerType === 'touch' && !cardHit) {
+      const startX = e.clientX;
+      const startY = e.clientY;
+      longPressDelayTimer = setTimeout(() => {
+        if (!tapState || tapState.moved || tapState.multi) return;
+        longPressRing.style.setProperty('--lx', `${startX}px`);
+        longPressRing.style.setProperty('--ly', `${startY}px`);
+        longPressRing.style.transform = `translate3d(${startX}px, ${startY}px, 0) scale(0.35)`;
+        void longPressRing.offsetWidth;
+        longPressRing.classList.add('charging');
+      }, 150);
+
+      longPressFireTimer = setTimeout(() => {
+        if (!tapState || tapState.moved || tapState.multi) return;
+        tapState.longPressFired = true;
+        cancelLongPress();
+        navigator.vibrate?.(16);
+        const rect = mapEl.getBoundingClientRect();
+        const lngLat = map.unproject([startX - rect.left, startY - rect.top]);
+        closeTopPanels();
+        scanRadius(lngLat.lat, lngLat.lng, 15);
+      }, 620);
+    }
+  });
+
+  mapEl.addEventListener('pointermove', (e) => {
+    if (activePointers.has(e.pointerId)) {
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (tapState && tapState.id === e.pointerId && !tapState.moved) {
+        if (Math.hypot(e.clientX - tapState.x, e.clientY - tapState.y) > 10) {
+          tapState.moved = true;
+          cancelLongPress();
+        }
+      }
+      return;
+    }
+
+    // Desktop mouse-only card hover preview
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      setPointerMode('mouse');
+      const hit = hitTestLiveCard(e.clientX, e.clientY);
+      if (hit) {
+        if (hoveredCardEntry && hoveredCardEntry !== hit.entry) {
+          hoveredCardEntry.el.classList.remove('hovered');
+        }
+        hoveredCardEntry = hit.entry;
+        hoveredCardEntry.el.classList.add('hovered');
+        tooltipEl.classList.remove('show');
+        map.getCanvas().style.cursor = 'pointer';
+      } else if (hoveredCardEntry) {
+        clearHoveredCard();
+        map.getCanvas().style.cursor = '';
+      }
+    }
+  });
+
+  mapEl.addEventListener('pointerup', (e) => {
+    activePointers.delete(e.pointerId);
+    cancelLongPress();
+
+    if (tapState && tapState.id === e.pointerId) {
+      const elapsed = performance.now() - tapState.t;
+      const isCleanTap = !tapState.multi && !tapState.moved && !tapState.longPressFired && elapsed < 450;
+      const tsRef = tapState;
+      tapState = null;
+
+      if (isCleanTap) {
+        const hit = hitTestLiveCard(e.clientX, e.clientY);
+        if (hit) {
+          lastCardTapTs = performance.now();
+          closeTopPanels();
+          if (hit.hitPreset) {
+            cycleCardPreset(hit.entry, 1);
+          } else {
+            openTrafficSheet(hit.entry.cam);
+          }
+          return;
+        }
+        // Check if empty map was tapped (neither card nor deck pin)
+        setTimeout(() => {
+          if (performance.now() - lastDeckClickTs > 90 && performance.now() - lastCardTapTs > 90 && !tsRef.longPressFired) {
+            closeTopPanels();
+          }
+        }, 45);
+      }
+    }
+  });
+
+  mapEl.addEventListener('pointercancel', (e) => {
+    activePointers.delete(e.pointerId);
+    cancelLongPress();
+    if (tapState && tapState.id === e.pointerId) tapState = null;
+  });
+
+  mapEl.addEventListener('pointerleave', () => {
+    clearHoveredCard();
+  });
+
+  // Prevent double-tap/double-click zoom when rapidly tapping live camera cards
+  mapEl.addEventListener('dblclick', (e) => {
+    if (hitTestLiveCard(e.clientX, e.clientY)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, true);
+
+  // Desktop right-click (distinguished from right-drag 3D rotate)
+  let rightDownPos = null;
+  mapEl.addEventListener('mousedown', (e) => {
+    if (e.button === 2) rightDownPos = { x: e.clientX, y: e.clientY };
+  });
+  map.on('contextmenu', (e) => {
+    if (state.lastPointerType === 'touch') return;
+    if (rightDownPos) {
+      const dist = Math.hypot(e.originalEvent.clientX - rightDownPos.x, e.originalEvent.clientY - rightDownPos.y);
+      rightDownPos = null;
+      if (dist > 6) return;
+    }
+    closeTopPanels();
+    scanRadius(e.lngLat.lat, e.lngLat.lng, 15);
+  });
+
+  // ==========================================================================
+  // 7. Filtering & Search
   // ==========================================================================
   function matchesSpeedLimit(cam) {
     const f = state.speedFilter;
     if (f === 'all') return true;
     const v = parseInt(cam.ms || '', 10);
-    if (f === 'unknown') return isNaN(v);
     if (f === 'low') return !isNaN(v) && v <= 50;
     return v === parseInt(f, 10);
   }
@@ -810,133 +905,336 @@
       : [];
 
     state.filteredSpeed = state.showSpeed
-      ? state.data.speed.filter(c => matchesSpeedLimit(c) && matchesSearch(`${c.id} ${c.n || ''} ${c.ms || ''} ${c.r || ''} ${c.city || ''} ${c.near || ''} ${c.note || ''} peltipoliisi speed`))
+      ? state.data.speed.filter(c => matchesSpeedLimit(c) && matchesSearch(`${c.id} ${c.n || ''} ${c.ms || ''} ${c.r || ''} ${c.city || ''} ${c.near || ''} peltipoliisi speed`))
       : [];
 
     state.filteredSurv = state.showSurv
       ? state.data.surveillance.filter(c => matchesSearch(`${c.id} ${c.n || ''} ${c.op || ''} ${c.city || ''} ${c.near || ''} surveillance`))
       : [];
 
-    // Rebuild Supercluster indices
-    scTraffic = buildSupercluster(state.filteredTraffic, 'traffic');
-    scSpeed = buildSupercluster(state.filteredSpeed, 'speed');
-    scSurv = buildSupercluster(state.filteredSurv, 'surv');
-
     updateDeckLayers();
     scheduleOverlaySync();
 
-    // Update stats
-    const totalFeeds = state.filteredTraffic.reduce((acc, c) => acc + (c.p ? c.p.length : 0), 0);
-    document.getElementById('stat-traffic').textContent = state.filteredTraffic.length.toLocaleString();
-    document.getElementById('stat-speed').textContent = state.filteredSpeed.length.toLocaleString();
-    document.getElementById('stat-feeds').textContent = totalFeeds.toLocaleString();
-    document.getElementById('meta-traffic').textContent = `${state.data.traffic.length} stations · ${state.data.traffic.reduce((a, c) => a + (c.p?.length || 0), 0)} feeds`;
-    document.getElementById('meta-speed').textContent = `${state.data.speed.length} fixed cameras`;
-    document.getElementById('meta-surv').textContent = `${state.data.surveillance.length} surveillance cams`;
-
+    const statsEl = document.getElementById('opt-stats');
+    if (statsEl) {
+      statsEl.textContent = `${state.filteredTraffic.length} traffic · ${state.filteredSpeed.length} speed`;
+    }
     renderSearchResults();
   }
 
+  let currentSearchMatches = [];
   function renderSearchResults() {
+    const q = state.search.trim();
+    const quickCities = document.getElementById('quick-cities');
+    const resultsWrap = document.getElementById('results-wrap');
     const listEl = document.getElementById('results-list');
     const cntEl = document.getElementById('match-count');
-    const q = state.search.trim();
+
     if (!q) {
-      listEl.style.display = 'none';
-      cntEl.textContent = '';
+      quickCities.hidden = false;
+      resultsWrap.hidden = true;
+      currentSearchMatches = [];
       return;
     }
+
+    quickCities.hidden = true;
+    resultsWrap.hidden = false;
+
     const combined = [
-      ...state.filteredTraffic.map(c => ({ kind: 'traffic', cam: c, label: c.n, sub: `${c.r || c.id} · ${c.city}` })),
-      ...state.filteredSpeed.map(c => ({ kind: 'speed', cam: c, label: c.n || (c.near ? `Near ${c.near}` : `Speed Cam ${c.city}`), sub: `${c.ms ? c.ms + ' km/h' : 'Speed'} · ${c.city}` })),
-      ...state.filteredSurv.map(c => ({ kind: 'surv', cam: c, label: c.n, sub: c.city || 'Surveillance' }))
+      ...state.filteredTraffic.map(c => ({ kind: 'traffic', cam: c, label: formatCamShortName(c), sub: c.r || c.city || c.id })),
+      ...state.filteredSpeed.map(c => ({ kind: 'speed', cam: c, label: c.n || (c.near ? `Near ${c.near}` : `Speed Cam ${c.city || ''}`), sub: `${c.ms ? c.ms + ' km/h' : 'Speed'}` })),
+      ...state.filteredSurv.map(c => ({ kind: 'surv', cam: c, label: c.n || 'Surveillance', sub: c.city || 'Camera' }))
     ];
-    cntEl.textContent = `${combined.length} matches`;
-    listEl.style.display = 'flex';
+    currentSearchMatches = combined.slice(0, 40);
+    cntEl.textContent = `${combined.length}`;
+
     if (!combined.length) {
-      listEl.innerHTML = `<div style="padding:10px;color:var(--muted);font-size:12px;text-align:center;">No cameras match "${esc(q)}"</div>`;
+      listEl.innerHTML = `<div style="padding:12px;color:var(--muted);font-size:13px;text-align:center;">No cameras match "${esc(q)}"</div>`;
       return;
     }
-    const shown = combined.slice(0, 60);
-    listEl.innerHTML = shown.map((item, idx) => {
+
+    listEl.innerHTML = currentSearchMatches.map((item, idx) => {
       const dotCls = item.kind === 'traffic' ? 'cyan' : item.kind === 'speed' ? 'rose' : 'violet';
-      return `<div class="res-item" data-idx="${idx}">
-        <div class="res-left"><span class="dot ${dotCls}" style="width:8px;height:8px;"></span><span class="res-name">${esc(item.label)}</span></div>
+      return `<div class="res-item" data-search-idx="${idx}">
+        <div class="res-left"><span class="dot ${dotCls}"></span><span class="res-name">${esc(item.label)}</span></div>
         <span class="res-sub">${esc(item.sub)}</span>
       </div>`;
-    }).join('') + (combined.length > 60 ? `<div style="padding:6px;text-align:center;color:var(--muted);font-size:11px;">+ ${combined.length - 60} more on map</div>` : '');
-
-    listEl.querySelectorAll('.res-item').forEach(el => {
-      el.addEventListener('click', () => {
-        const it = shown[parseInt(el.dataset.idx, 10)];
-        map.flyTo({ center: [it.cam.lon, it.cam.lat], zoom: 13, pitch: state.enable3D ? 48 : 0, duration: 750 });
-        if (it.kind === 'traffic') openTrafficInspector(it.cam);
-        else if (it.kind === 'speed') openSpeedInspector(it.cam);
-        else openSurvInspector(it.cam);
-      });
-    });
+    }).join('');
   }
 
+  function jumpToMatch(it) {
+    if (!it) return;
+    closeTopPanels();
+    map.flyTo({ center: [it.cam.lon, it.cam.lat], zoom: 13, pitch: state.enable3D ? 48 : 0, duration: 750 });
+    if (it.kind === 'traffic') openTrafficSheet(it.cam);
+    else if (it.kind === 'speed') openSpeedSheet(it.cam);
+    else openSurvSheet(it.cam);
+  }
+
+  document.getElementById('results-list').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-search-idx]');
+    if (!row) return;
+    jumpToMatch(currentSearchMatches[parseInt(row.dataset.searchIdx, 10)]);
+  });
+
   // ==========================================================================
-  // 8. Inspector Drawer, Lightbox & Radar Scanner
+  // 8. Camera Sheet (Draggable Bottom Sheet on Mobile + Swipeable Carousel)
   // ==========================================================================
-  function openInspector(badge, badgeColor, title, sub, bodyHtml) {
-    const b = document.getElementById('insp-badge');
+  const sheetEl = document.getElementById('sheet');
+  const sheetBodyEl = document.getElementById('sheet-body');
+  let activeTrafficCam = null;
+
+  function openSheet(badge, badgeColor, title, sub, bodyHtml) {
+    const b = document.getElementById('sheet-badge');
     b.textContent = badge;
     b.style.color = badgeColor;
     b.style.borderColor = badgeColor;
-    b.style.background = 'rgba(255,255,255,0.06)';
-    document.getElementById('insp-title').textContent = title;
-    document.getElementById('insp-sub').textContent = sub;
-    document.getElementById('insp-body').innerHTML = bodyHtml;
-    document.getElementById('inspector').classList.add('open');
-    scheduleOverlaySync();
+    document.getElementById('sheet-title').textContent = title;
+    document.getElementById('sheet-sub').textContent = sub;
+    sheetBodyEl.innerHTML = bodyHtml;
+    sheetBodyEl.scrollTop = 0;
+    sheetEl.style.transform = '';
+    sheetEl.classList.remove('dragging');
+    sheetEl.classList.add('open');
+    setTimeout(scheduleOverlaySync, 60);
+    setTimeout(scheduleOverlaySync, 320);
   }
 
-  window.copyCoords = function (lat, lon) {
+  function closeSheet() {
+    sheetEl.classList.remove('open', 'dragging');
+    sheetEl.style.transform = '';
+    activeTrafficCam = null;
+    if (state.selectedTrafficId) {
+      state.selectedTrafficId = null;
+      updateDeckLayers();
+    }
+    setTimeout(scheduleOverlaySync, 280);
+  }
+
+  // Mobile Bottom Sheet Drag-to-Dismiss
+  let sheetDrag = null;
+  function startSheetDrag(e) {
+    if (window.innerWidth > 760 || !sheetEl.classList.contains('open')) return;
+    if (e.target.closest('.carousel, button, a')) return;
+    const isHeader = !!e.target.closest('.sheet-handle-bar, .sheet-header');
+    if (!isHeader && sheetBodyEl.scrollTop > 0) return;
+
+    const pt = e.touches ? e.touches[0] : e;
+    sheetDrag = {
+      startY: pt.clientY,
+      startX: pt.clientX,
+      lastY: pt.clientY,
+      lastT: performance.now(),
+      vy: 0,
+      dy: 0,
+      locked: isHeader
+    };
+  }
+
+  function moveSheetDrag(e) {
+    if (!sheetDrag) return;
+    const pt = e.touches ? e.touches[0] : e;
+    const dx = pt.clientX - sheetDrag.startX;
+    const dy = pt.clientY - sheetDrag.startY;
+
+    if (!sheetDrag.locked) {
+      if (dy > 8 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+        sheetDrag.locked = true;
+      } else if (Math.abs(dx) > 8 || dy < -8) {
+        sheetDrag = null;
+        return;
+      } else {
+        return;
+      }
+    }
+
+    if (e.cancelable) e.preventDefault();
+    const now = performance.now();
+    const dt = Math.max(1, now - sheetDrag.lastT);
+    sheetDrag.vy = (pt.clientY - sheetDrag.lastY) / dt;
+    sheetDrag.lastY = pt.clientY;
+    sheetDrag.lastT = now;
+
+    // Rubber-band resistance when pulling upward
+    const clampedDy = dy < 0 ? dy * 0.18 : dy;
+    sheetDrag.dy = clampedDy;
+    sheetEl.classList.add('dragging');
+    sheetEl.style.transform = `translate3d(0, ${clampedDy}px, 0)`;
+  }
+
+  function endSheetDrag() {
+    if (!sheetDrag) return;
+    const { dy, vy, locked } = sheetDrag;
+    sheetDrag = null;
+    sheetEl.classList.remove('dragging');
+    if (!locked) return;
+
+    if (dy > 105 || (dy > 35 && vy > 0.5)) {
+      closeSheet();
+    } else {
+      sheetEl.style.transform = '';
+    }
+  }
+
+  sheetEl.addEventListener('touchstart', startSheetDrag, { passive: true });
+  sheetEl.addEventListener('touchmove', moveSheetDrag, { passive: false });
+  sheetEl.addEventListener('touchend', endSheetDrag);
+  sheetEl.addEventListener('touchcancel', endSheetDrag);
+
+  function copyCoords(lat, lon) {
     const txt = `${lat}, ${lon}`;
     navigator.clipboard?.writeText(txt).then(() => toast(`Copied ${txt}`)).catch(() => toast(txt));
-  };
+  }
 
-  window.openLightbox = function (src, caption) {
-    document.getElementById('lightbox-img').src = src;
-    document.getElementById('lightbox-cap').textContent = caption;
-    document.getElementById('lightbox').classList.add('open');
-  };
+  // Swipeable Carousel inside Camera Sheet
+  function bindSheetCarousel(cam) {
+    const carousel = sheetBodyEl.querySelector('.carousel');
+    if (!carousel) return;
+    const track = carousel.querySelector('.carousel-track');
+    const dots = Array.from(sheetBodyEl.querySelectorAll('.carousel-dot'));
+    const countEl = carousel.querySelector('.carousel-count');
+    const captionEl = carousel.querySelector('.carousel-caption');
+    const presets = cam.p || [];
+    let idx = Math.min(state.presetIndexById[cam.id] || 0, Math.max(0, presets.length - 1));
 
-  async function openTrafficInspector(cam) {
+    function getPresetName(i) {
+      const detail = state.stationCache[cam.id];
+      const pr = detail?.properties?.presets?.find(p => p.id === presets[i]);
+      return pr?.presentationName || `View ${i + 1}`;
+    }
+
+    function goTo(nextIdx, animate = true) {
+      if (!presets.length) return;
+      idx = Math.max(0, Math.min(presets.length - 1, nextIdx));
+      state.presetIndexById[cam.id] = idx;
+      track.classList.toggle('dragging', !animate);
+      track.style.transform = `translate3d(${-idx * 100}%, 0, 0)`;
+      if (countEl) countEl.textContent = `${idx + 1} / ${presets.length}`;
+      if (captionEl) captionEl.textContent = getPresetName(idx);
+      dots.forEach((d, i) => d.classList.toggle('active', i === idx));
+      scheduleOverlaySync();
+    }
+
+    goTo(idx, false);
+    carousel._updateCaption = () => {
+      if (captionEl) captionEl.textContent = getPresetName(idx);
+    };
+
+    carousel.querySelector('.carousel-arrow.prev')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      goTo((idx - 1 + presets.length) % presets.length);
+    });
+    carousel.querySelector('.carousel-arrow.next')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      goTo((idx + 1) % presets.length);
+    });
+    dots.forEach((dot, i) => dot.addEventListener('click', () => goTo(i)));
+
+    // Touch horizontal swipe for carousel
+    let swipe = null;
+    let lastSwipeTs = 0;
+    carousel.addEventListener('touchstart', (e) => {
+      if (e.touches.length !== 1) return;
+      swipe = {
+        startX: e.touches[0].clientX,
+        startY: e.touches[0].clientY,
+        dx: 0,
+        axis: null,
+        width: carousel.offsetWidth || 320
+      };
+    }, { passive: true });
+
+    carousel.addEventListener('touchmove', (e) => {
+      if (!swipe || e.touches.length !== 1) return;
+      const dx = e.touches[0].clientX - swipe.startX;
+      const dy = e.touches[0].clientY - swipe.startY;
+      if (!swipe.axis) {
+        if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) swipe.axis = 'x';
+        else if (Math.abs(dy) > 8) swipe.axis = 'y';
+        else return;
+      }
+      if (swipe.axis !== 'x') return;
+      if (presets.length <= 1) return;
+      if (e.cancelable) e.preventDefault();
+      swipe.dx = dx;
+      lastSwipeTs = performance.now();
+      const damp = ((idx === 0 && dx > 0) || (idx === presets.length - 1 && dx < 0)) ? 0.25 : 1;
+      const pct = (-idx * 100) + ((dx * damp) / swipe.width) * 100;
+      track.classList.add('dragging');
+      track.style.transform = `translate3d(${pct}%, 0, 0)`;
+    }, { passive: false });
+
+    carousel.addEventListener('touchend', () => {
+      if (!swipe) return;
+      const { dx, axis, width } = swipe;
+      swipe = null;
+      if (axis === 'x' && presets.length > 1) {
+        lastSwipeTs = performance.now();
+        if (dx < -Math.min(55, width * 0.18) && idx < presets.length - 1) goTo(idx + 1);
+        else if (dx > Math.min(55, width * 0.18) && idx > 0) goTo(idx - 1);
+        else goTo(idx);
+      }
+    });
+
+    // Click/tap slide to open fullscreen touch-zoomable Lightbox
+    carousel.addEventListener('click', (e) => {
+      if (e.target.closest('.carousel-arrow')) return;
+      if (performance.now() - lastSwipeTs < 350) return;
+      const items = presets.map((pid, i) => ({
+        url: `https://weathercam.digitraffic.fi/${pid}.jpg`,
+        caption: `${formatCamShortName(cam)} · ${getPresetName(i)} (${pid})`
+      }));
+      openLightbox(items, idx);
+    });
+  }
+
+  async function openTrafficSheet(cam) {
+    activeTrafficCam = cam;
     state.selectedTrafficId = cam.id;
     updateDeckLayers();
     scheduleOverlaySync();
 
-    const ts = Date.now();
+    const ts = state.picCacheTs;
     const presets = cam.p || [];
     const nearSpeed = state.data.speed
       .map(s => ({ s, d: haversineKm(cam.lat, cam.lon, s.lat, s.lon) }))
-      .filter(x => x.d <= 15)
+      .filter(x => x.d <= 12)
       .sort((a, b) => a.d - b.d)
-      .slice(0, 5);
+      .slice(0, 3);
 
-    const cardsHtml = presets.map((pid, idx) => `
-      <div class="cam-card" id="preset-card-${esc(pid)}">
-        <div class="cam-card-head">
-          <span class="preset-label" style="font-weight:600;">View #${idx + 1} · <span style="font-family:var(--mono);color:var(--cyan);">${esc(pid)}</span></span>
-          <span class="preset-res" style="color:var(--muted);font-family:var(--mono);font-size:10.5px;">LIVE</span>
-        </div>
-        <div class="cam-img-wrap" onclick="openLightbox('https://weathercam.digitraffic.fi/${esc(pid)}.jpg?t=${ts}', '${esc(cam.n)} — ${esc(pid)}')">
-          <img src="https://weathercam.digitraffic.fi/${esc(pid)}.jpg?t=${ts}" loading="lazy" alt="${esc(pid)}"
-               onerror="this.parentElement.innerHTML='<div class=cam-img-err>Image temporarily unavailable from Digitraffic</div>'" />
-        </div>
+    const slidesHtml = presets.map(pid => `
+      <div class="carousel-slide">
+        <img src="https://weathercam.digitraffic.fi/${esc(pid)}.jpg?t=${ts}" loading="eager" alt="${esc(pid)}"
+             onerror="this.parentElement.innerHTML='<div class=cam-img-err>Image temporarily unavailable</div>'" />
       </div>
     `).join('');
 
+    const carouselHtml = presets.length ? `
+      <div class="carousel">
+        <div class="carousel-track">${slidesHtml}</div>
+        ${presets.length > 1 ? `
+          <button class="carousel-arrow prev" type="button" aria-label="Previous view">‹</button>
+          <button class="carousel-arrow next" type="button" aria-label="Next view">›</button>
+        ` : ''}
+        <div class="carousel-overlay-bar">
+          <span class="carousel-caption">View 1</span>
+          <span class="carousel-count">1 / ${presets.length}</span>
+        </div>
+      </div>
+      ${presets.length > 1 ? `
+        <div class="carousel-dots">
+          ${presets.map((_, i) => `<button class="carousel-dot${i === 0 ? ' active' : ''}" type="button" aria-label="View ${i + 1}"></button>`).join('')}
+        </div>
+      ` : ''}
+    ` : '';
+
     const nearHtml = nearSpeed.length ? `
       <div>
-        <div class="section-label"><span>Nearest Speed Cameras (&le;15 km)</span></div>
-        <div class="results-list" style="max-height:150px;">
+        <div class="panel-label">Speed cameras nearby</div>
+        <div class="results-list">
           ${nearSpeed.map(x => `
-            <div class="res-item" onclick="jumpToSpeed(${x.s.id})">
-              <div class="res-left"><span class="dot rose" style="width:8px;height:8px;"></span><span class="res-name">${esc(x.s.ms ? x.s.ms + ' km/h Speed Cam' : 'Speed Camera')} ${x.s.dir ? '(' + esc(x.s.dir) + ')' : ''}</span></div>
+            <div class="res-item" data-jump-speed="${x.s.id}">
+              <div class="res-left"><span class="dot rose"></span><span class="res-name">${esc(x.s.ms ? x.s.ms + ' km/h' : 'Speed Camera')}${x.s.dir ? ' · ' + esc(x.s.dir) : ''}</span></div>
               <span class="res-sub">${x.d.toFixed(1)} km</span>
             </div>
           `).join('')}
@@ -944,34 +1242,25 @@
       </div>` : '';
 
     const html = `
-      <div class="kv-grid">
-        <div class="kv"><div class="kv-k">Station ID</div><div class="kv-v" style="color:var(--cyan);">${esc(cam.id)}</div></div>
-        <div class="kv"><div class="kv-k">Road / Region</div><div class="kv-v" id="meta-road">${esc(cam.r || '—')} · ${esc(cam.city || '')}</div></div>
-        <div class="kv"><div class="kv-k">Coordinates</div><div class="kv-v">${cam.lat}, ${cam.lon}</div></div>
-        <div class="kv"><div class="kv-k">Camera Feeds</div><div class="kv-v">${presets.length} active views</div></div>
+      ${carouselHtml}
+      <div class="btn-row-3">
+        <button class="btn primary" data-action="refresh-pics" type="button">↻ Refresh</button>
+        <a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${cam.lat},${cam.lon}">Street ↗</a>
+        <button class="btn" data-copy-lat="${cam.lat}" data-copy-lon="${cam.lon}" type="button">Copy GPS</button>
       </div>
-      <div class="btn-row">
-        <button class="btn primary" onclick="refreshTrafficImages('${esc(cam.id)}')">↻ Reload Live Pics</button>
-        <button class="btn" onclick="copyCoords(${cam.lat}, ${cam.lon})">⎘ Copy GPS</button>
-      </div>
-      <div class="btn-row">
-        <a class="btn" style="text-decoration:none;" target="_blank" href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${cam.lat},${cam.lon}">Street View ↗</a>
-        <a class="btn" style="text-decoration:none;" target="_blank" href="https://liikennetilanne.fintraffic.fi/map/?x=${cam.lon}&y=${cam.lat}&z=13">Fintraffic Map ↗</a>
-      </div>
-      <div class="section-label"><span>Live Camera Views (Click to Zoom)</span></div>
-      <div class="cam-grid">${cardsHtml}</div>
       ${nearHtml}
     `;
 
-    openInspector(
-      'FINTRAFFIC TRAFFIC CAM',
+    openSheet(
+      cam.r ? `KELIKAMERA · ${cam.r}` : 'KELIKAMERA',
       'var(--cyan)',
-      cam.n,
-      `${cam.city || 'Finland'} · Updated ${cam.u ? cam.u.slice(0, 16).replace('T', ' ') + ' UTC' : 'Live'}`,
+      formatCamShortName(cam),
+      `${cam.city || 'Finland'} · ${cam.id}`,
       html
     );
+    bindSheetCarousel(cam);
 
-    // Lazy-fetch detailed station metadata from Digitraffic
+    // Lazy-fetch richer Finnish station & preset labels from Digitraffic
     try {
       let detail = state.stationCache[cam.id];
       if (!detail) {
@@ -983,78 +1272,36 @@
           state.stationCache[cam.id] = detail;
         }
       }
-      if (detail && detail.properties) {
+      if (detail?.properties && activeTrafficCam?.id === cam.id) {
         const p = detail.properties;
-        const fiName = p.names?.fi || p.names?.en || cam.n;
+        const fiName = p.names?.fi || p.names?.en;
         const muni = p.municipality || cam.city || '';
-        if (document.getElementById('insp-title').textContent === cam.n) {
-          document.getElementById('insp-title').textContent = fiName;
-          const subEl = document.getElementById('insp-sub');
-          subEl.textContent = `${muni}${p.cameraType ? ' · ' + p.cameraType : ''} · Live every ${Math.round((p.collectionInterval || 600) / 60)}m`;
-          const roadEl = document.getElementById('meta-road');
-          if (roadEl && muni) roadEl.textContent = `${cam.r || 'Road'} · ${muni}`;
-          (p.presets || []).forEach(pr => {
-            const card = document.getElementById(`preset-card-${pr.id}`);
-            if (card) {
-              const lbl = card.querySelector('.preset-label');
-              const res = card.querySelector('.preset-res');
-              if (lbl && pr.presentationName) lbl.innerHTML = `${esc(pr.presentationName)} · <span style="font-family:var(--mono);color:var(--cyan);">${esc(pr.id)}</span>`;
-              if (res && pr.resolution) res.textContent = pr.resolution;
-            }
-          });
-        }
+        if (fiName) document.getElementById('sheet-title').textContent = fiName;
+        if (muni) document.getElementById('sheet-sub').textContent = `${muni} · ${cam.id}`;
+        sheetBodyEl.querySelector('.carousel')?._updateCaption?.();
       }
     } catch (_) { /* silent fallback */ }
   }
 
-  window.refreshTrafficImages = function () {
-    const ts = Date.now();
-    state.picCacheTs = ts;
-    document.querySelectorAll('#insp-body .cam-card img').forEach(img => {
-      const base = img.src.split('?')[0];
-      img.src = `${base}?t=${ts}`;
-    });
-    scheduleOverlaySync();
-    toast('Refreshed live camera feeds');
-  };
-
-  window.jumpToSpeed = function (id) {
-    const c = state.data.speed.find(x => x.id === id);
-    if (c) {
-      map.flyTo({ center: [c.lon, c.lat], zoom: 14, pitch: state.enable3D ? 48 : 0, duration: 700 });
-      openSpeedInspector(c);
-    }
-  };
-
-  window.jumpToTraffic = function (id) {
-    const c = state.data.traffic.find(x => x.id === id);
-    if (c) {
-      map.flyTo({ center: [c.lon, c.lat], zoom: 13, pitch: state.enable3D ? 48 : 0, duration: 700 });
-      openTrafficInspector(c);
-    }
-  };
-
-  function openSpeedInspector(cam) {
+  function openSpeedSheet(cam) {
+    activeTrafficCam = null;
     state.selectedTrafficId = null;
     updateDeckLayers();
+
     const isRed = cam.t === 'speed_redlight' || cam.t === 'redlight';
-    const typeLabel = cam.t === 'speed_redlight' ? 'Speed + Red-Light Camera' : (cam.t === 'redlight' ? 'Red-Light Camera' : 'Fixed Speed Camera (Peltipoliisi)');
+    const typeLabel = cam.t === 'speed_redlight' ? 'Speed + Red-Light' : (cam.t === 'redlight' ? 'Red-Light Camera' : 'Speed Camera');
     const nearTraffic = state.data.traffic
       .map(t => ({ t, d: haversineKm(cam.lat, cam.lon, t.lat, t.lon) }))
-      .sort((a, b) => a.d - b.d)
-      .slice(0, 3);
+      .sort((a, b) => a.d - b.d)[0];
 
-    const ts = Date.now();
-    const nearCamPreview = nearTraffic[0] && nearTraffic[0].d <= 20 && nearTraffic[0].t.p?.[0] ? `
+    const nearCamHtml = nearTraffic && nearTraffic.d <= 20 && nearTraffic.t.p?.[0] ? `
       <div>
-        <div class="section-label"><span>Nearest Live Road Cam (${nearTraffic[0].d.toFixed(1)} km away)</span></div>
-        <div class="cam-card">
-          <div class="cam-card-head">
-            <span style="font-weight:600;cursor:pointer;color:var(--cyan);" onclick="jumpToTraffic('${esc(nearTraffic[0].t.id)}')">${esc(nearTraffic[0].t.n)} →</span>
-            <span style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">${esc(nearTraffic[0].t.id)}</span>
-          </div>
-          <div class="cam-img-wrap" onclick="openLightbox('https://weathercam.digitraffic.fi/${esc(nearTraffic[0].t.p[0])}.jpg?t=${ts}', '${esc(nearTraffic[0].t.n)}')">
-            <img src="https://weathercam.digitraffic.fi/${esc(nearTraffic[0].t.p[0])}.jpg?t=${ts}" loading="lazy" alt="Nearest road cam" />
+        <div class="panel-label">Nearest live road cam (${nearTraffic.d.toFixed(1)} km)</div>
+        <div class="mini-cam-card" data-jump-traffic="${esc(nearTraffic.t.id)}">
+          <img src="https://weathercam.digitraffic.fi/${esc(nearTraffic.t.p[0])}.jpg?t=${state.picCacheTs}" loading="lazy" alt="${esc(nearTraffic.t.n)}" />
+          <div class="mini-cam-meta">
+            <span>${esc(formatCamShortName(nearTraffic.t))}</span>
+            <span>Open →</span>
           </div>
         </div>
       </div>` : '';
@@ -1063,63 +1310,54 @@
       <div class="speed-sign-hero">
         <div class="fi-sign ${cam.ms ? '' : 'unknown'}">${cam.ms ? esc(cam.ms) : '?!'}</div>
         <div>
-          <div style="font-size:14px;font-weight:700;">${esc(typeLabel)}</div>
-          <div style="font-size:12px;color:var(--muted);margin-top:3px;">
-            ${cam.ms ? `Enforced limit: <strong style="color:#fff;">${esc(cam.ms)} km/h</strong>` : 'Limit not tagged in OSM (verify road signage)'}
+          <div style="font-size:15px;font-weight:700;">${esc(typeLabel)}</div>
+          <div style="font-size:13px;color:var(--muted);margin-top:3px;">
+            ${cam.ms ? `Limit <strong style="color:#fff;">${esc(cam.ms)} km/h</strong>` : 'Speed limit not tagged'}
+            ${cam.dir ? ` · ${esc(cam.dir)}` : ''}
           </div>
-          ${cam.dir ? `<div style="font-size:11.5px;color:var(--amber);margin-top:3px;font-family:var(--mono);">Direction: ${esc(cam.dir)}</div>` : ''}
         </div>
       </div>
-
-      <div class="kv-grid">
-        <div class="kv"><div class="kv-k">Nearest City</div><div class="kv-v">${esc(cam.city || 'Finland')} (${cam.cd ?? '?'} km)</div></div>
-        <div class="kv"><div class="kv-k">Road Context</div><div class="kv-v">${esc(cam.r || cam.near || '—')}</div></div>
-        <div class="kv"><div class="kv-k">Coordinates</div><div class="kv-v">${cam.lat}, ${cam.lon}</div></div>
-        <div class="kv"><div class="kv-k">OSM Node ID</div><div class="kv-v">#${esc(cam.id)}</div></div>
+      <div class="info-strip">
+        ${cam.r || cam.near ? `<span class="info-tag">Road <strong>${esc(cam.r || cam.near)}</strong></span>` : ''}
+        <span class="info-tag">GPS <strong>${cam.lat}, ${cam.lon}</strong></span>
       </div>
-
-      ${cam.note ? `<div class="kv"><div class="kv-k">Mapper Note</div><div class="kv-v" style="font-family:var(--font);font-weight:400;">${esc(cam.note)}</div></div>` : ''}
-
-      <div class="btn-row">
-        <a class="btn primary" style="text-decoration:none;" target="_blank" href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${cam.lat},${cam.lon}">Google Street View ↗</a>
-        <button class="btn" onclick="copyCoords(${cam.lat}, ${cam.lon})">⎘ Copy GPS</button>
+      <div class="btn-row-3">
+        <a class="btn primary" target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${cam.lat},${cam.lon}">Street ↗</a>
+        <a class="btn" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${cam.lat},${cam.lon}">Maps ↗</a>
+        <button class="btn" data-copy-lat="${cam.lat}" data-copy-lon="${cam.lon}" type="button">Copy GPS</button>
       </div>
-      <div class="btn-row">
-        <a class="btn" style="text-decoration:none;" target="_blank" href="https://www.openstreetmap.org/node/${cam.id}">View on OSM ↗</a>
-        <a class="btn" style="text-decoration:none;" target="_blank" href="https://www.google.com/maps/search/?api=1&query=${cam.lat},${cam.lon}">Google Maps ↗</a>
-      </div>
-      ${nearCamPreview}
+      ${nearCamHtml}
     `;
 
-    openInspector(
-      isRed ? 'SPEED + RED-LIGHT CAM' : 'SPEED CAMERA · PELTIPOLIISI',
+    openSheet(
+      isRed ? 'SPEED + RED-LIGHT' : 'PELTIPOLIISI',
       isRed ? 'var(--amber)' : 'var(--rose)',
-      cam.n || (cam.near ? `Speed Camera near ${cam.near}` : `Speed Camera (${cam.city || 'Finland'})`),
-      `${cam.city || 'Finland'} · OpenStreetMap Enforcement Data`,
+      cam.n || (cam.near ? `Near ${cam.near}` : `Speed Camera`),
+      `${cam.city || 'Finland'}${cam.cd != null ? ` · ${cam.cd} km` : ''}`,
       html
     );
   }
 
-  function openSurvInspector(cam) {
+  function openSurvSheet(cam) {
+    activeTrafficCam = null;
     state.selectedTrafficId = null;
     updateDeckLayers();
+
     const html = `
-      <div class="kv-grid">
-        <div class="kv"><div class="kv-k">Operator / Name</div><div class="kv-v">${esc(cam.op || cam.n)}</div></div>
-        <div class="kv"><div class="kv-k">Nearest City</div><div class="kv-v">${esc(cam.city || 'Finland')} (${cam.cd ?? '?'} km)</div></div>
-        <div class="kv"><div class="kv-k">Coordinates</div><div class="kv-v">${cam.lat}, ${cam.lon}</div></div>
-        <div class="kv"><div class="kv-k">OSM Node ID</div><div class="kv-v">#${esc(cam.id)}</div></div>
+      <div class="info-strip">
+        ${cam.op ? `<span class="info-tag">Operator <strong>${esc(cam.op)}</strong></span>` : ''}
+        <span class="info-tag">GPS <strong>${cam.lat}, ${cam.lon}</strong></span>
       </div>
-      ${cam.note ? `<div class="kv"><div class="kv-k">Note</div><div class="kv-v" style="font-family:var(--font);font-weight:400;">${esc(cam.note)}</div></div>` : ''}
       <div class="btn-row">
-        <a class="btn primary" style="text-decoration:none;" target="_blank" href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${cam.lat},${cam.lon}">Street View ↗</a>
-        <a class="btn" style="text-decoration:none;" target="_blank" href="https://www.openstreetmap.org/node/${cam.id}">View on OSM ↗</a>
+        <a class="btn primary" target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${cam.lat},${cam.lon}">Street View ↗</a>
+        <a class="btn" target="_blank" rel="noopener" href="https://www.openstreetmap.org/node/${cam.id}">OpenStreetMap ↗</a>
       </div>
     `;
-    openInspector('TRAFFIC SURVEILLANCE', 'var(--violet)', cam.n || 'Traffic Surveillance Camera', `${cam.city || 'Finland'} · OSM Surveillance`, html);
+    openSheet('SURVEILLANCE', 'var(--violet)', cam.n || 'Traffic Surveillance', `${cam.city || 'Finland'}`, html);
   }
 
   function scanRadius(lat, lon, radiusKm = 15) {
+    activeTrafficCam = null;
     state.scanCenter = { lat, lon, radiusKm };
     updateDeckLayers();
 
@@ -1127,47 +1365,297 @@
     const nearS = state.data.speed.map(c => ({ c, d: haversineKm(lat, lon, c.lat, c.lon) })).filter(x => x.d <= radiusKm).sort((a, b) => a.d - b.d);
 
     const html = `
-      <div class="kv-grid">
-        <div class="kv"><div class="kv-k">Traffic Cams</div><div class="kv-v" style="color:var(--cyan);">${nearT.length} in ${radiusKm} km</div></div>
-        <div class="kv"><div class="kv-k">Speed Cams</div><div class="kv-v" style="color:var(--rose);">${nearS.length} in ${radiusKm} km</div></div>
+      <div class="btn-row">
+        <div class="info-tag" style="text-align:center;padding:10px;"><strong style="color:var(--cyan);font-size:15px;">${nearT.length}</strong> Traffic</div>
+        <div class="info-tag" style="text-align:center;padding:10px;"><strong style="color:var(--rose);font-size:15px;">${nearS.length}</strong> Speed</div>
       </div>
-      <button class="btn danger" onclick="clearScanCircle()">× Clear Radar Circle</button>
-      <div class="section-label"><span>Speed Cameras in Range (${nearS.length})</span></div>
-      <div class="results-list" style="max-height:190px;">
-        ${nearS.length ? nearS.slice(0, 40).map(x => `
-          <div class="res-item" onclick="jumpToSpeed(${x.c.id})">
-            <div class="res-left"><span class="dot rose" style="width:8px;height:8px;"></span><span class="res-name">${esc(x.c.ms ? x.c.ms + ' km/h' : 'Speed Cam')} · ${esc(x.c.near || x.c.city || '')}</span></div>
-            <span class="res-sub">${x.d.toFixed(1)} km</span>
-          </div>`).join('') : '<div style="padding:8px;color:var(--muted);font-size:12px;">No speed cameras in this radius.</div>'}
-      </div>
-      <div class="section-label"><span>Traffic Cameras in Range (${nearT.length})</span></div>
-      <div class="results-list" style="max-height:190px;">
-        ${nearT.length ? nearT.slice(0, 40).map(x => `
-          <div class="res-item" onclick="jumpToTraffic('${esc(x.c.id)}')">
-            <div class="res-left"><span class="dot cyan" style="width:8px;height:8px;"></span><span class="res-name">${esc(x.c.n)}</span></div>
-            <span class="res-sub">${x.d.toFixed(1)} km</span>
-          </div>`).join('') : '<div style="padding:8px;color:var(--muted);font-size:12px;">No traffic cameras in this radius.</div>'}
-      </div>
+      <button class="btn danger" data-action="clear-scan" type="button">× Clear scan circle</button>
+      ${nearS.length ? `
+        <div>
+          <div class="panel-label">Speed cameras (${nearS.length})</div>
+          <div class="results-list">
+            ${nearS.slice(0, 20).map(x => `
+              <div class="res-item" data-jump-speed="${x.c.id}">
+                <div class="res-left"><span class="dot rose"></span><span class="res-name">${esc(x.c.ms ? x.c.ms + ' km/h' : 'Speed Cam')} · ${esc(x.c.near || x.c.city || '')}</span></div>
+                <span class="res-sub">${x.d.toFixed(1)} km</span>
+              </div>`).join('')}
+          </div>
+        </div>` : ''}
+      ${nearT.length ? `
+        <div>
+          <div class="panel-label">Traffic cameras (${nearT.length})</div>
+          <div class="results-list">
+            ${nearT.slice(0, 20).map(x => `
+              <div class="res-item" data-jump-traffic="${esc(x.c.id)}">
+                <div class="res-left"><span class="dot cyan"></span><span class="res-name">${esc(formatCamShortName(x.c))}</span></div>
+                <span class="res-sub">${x.d.toFixed(1)} km</span>
+              </div>`).join('')}
+          </div>
+        </div>` : ''}
     `;
-    openInspector('RADIUS RADAR SCAN', 'var(--green)', `${radiusKm} km Scan`, `Center: ${lat.toFixed(4)}, ${lon.toFixed(4)}`, html);
+
+    openSheet('NEARBY RADAR', 'var(--green)', `Within ${radiusKm} km`, `${lat.toFixed(4)}, ${lon.toFixed(4)}`, html);
   }
 
-  window.clearScanCircle = function () {
-    state.scanCenter = null;
-    updateDeckLayers();
-    document.getElementById('inspector').classList.remove('open');
-    scheduleOverlaySync();
+  // Event delegation for actions inside sheet body
+  sheetBodyEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action], [data-copy-lat], [data-jump-speed], [data-jump-traffic]');
+    if (!btn) return;
+
+    if (btn.dataset.action === 'refresh-pics') {
+      state.picCacheTs = Date.now();
+      sheetBodyEl.querySelectorAll('.carousel-slide img').forEach(img => {
+        const base = img.src.split('?')[0];
+        img.src = `${base}?t=${state.picCacheTs}`;
+      });
+      scheduleOverlaySync();
+      toast('Refreshed live photos');
+    } else if (btn.dataset.action === 'clear-scan') {
+      state.scanCenter = null;
+      updateDeckLayers();
+      closeSheet();
+    } else if (btn.dataset.copyLat) {
+      copyCoords(btn.dataset.copyLat, btn.dataset.copyLon);
+    } else if (btn.dataset.jumpSpeed) {
+      const c = state.data.speed.find(x => String(x.id) === btn.dataset.jumpSpeed);
+      if (c) {
+        map.flyTo({ center: [c.lon, c.lat], zoom: 14, pitch: state.enable3D ? 48 : 0, duration: 700 });
+        openSpeedSheet(c);
+      }
+    } else if (btn.dataset.jumpTraffic) {
+      const c = state.data.traffic.find(x => String(x.id) === btn.dataset.jumpTraffic);
+      if (c) {
+        map.flyTo({ center: [c.lon, c.lat], zoom: 13, pitch: state.enable3D ? 48 : 0, duration: 700 });
+        openTrafficSheet(c);
+      }
+    }
+  });
+
+  // ==========================================================================
+  // 9. Touch-Zoomable & Swipeable Fullscreen Lightbox
+  // ==========================================================================
+  const lbEl = document.getElementById('lightbox');
+  const lbStage = document.getElementById('lb-stage');
+  const lbImg = document.getElementById('lightbox-img');
+  const lbCap = document.getElementById('lightbox-cap');
+  const lbCounter = document.getElementById('lb-counter');
+  const lbDots = document.getElementById('lb-dots');
+  const lbPrev = document.getElementById('lb-prev');
+  const lbNext = document.getElementById('lb-next');
+
+  const lb = {
+    items: [],
+    idx: 0,
+    scale: 1,
+    tx: 0,
+    ty: 0,
+    pointers: new Map(),
+    pinchStartDist: 0,
+    pinchStartScale: 1,
+    dragStartX: 0,
+    dragStartY: 0,
+    startTx: 0,
+    startTy: 0,
+    lastTapTs: 0,
+    gestureMode: null // 'pan' | 'swipe-x' | 'dismiss-y' | 'pinch'
   };
 
+  function applyLbTransform(animate = false) {
+    lbImg.style.transition = animate ? 'transform 0.22s cubic-bezier(0.22, 1, 0.36, 1)' : 'none';
+    lbImg.style.transform = `translate3d(${lb.tx}px, ${lb.ty}px, 0) scale(${lb.scale})`;
+  }
+
+  function resetLbZoom(animate = false) {
+    lb.scale = 1;
+    lb.tx = 0;
+    lb.ty = 0;
+    lbEl.style.background = '';
+    applyLbTransform(animate);
+  }
+
+  function renderLbSlide() {
+    const item = lb.items[lb.idx];
+    if (!item) return;
+    resetLbZoom(false);
+    lbImg.src = `${item.url}?t=${state.picCacheTs}`;
+    lbCap.textContent = item.caption;
+    lbCounter.textContent = lb.items.length > 1 ? `${lb.idx + 1} / ${lb.items.length}` : 'LIVE';
+    lbPrev.hidden = lb.items.length <= 1;
+    lbNext.hidden = lb.items.length <= 1;
+    lbDots.innerHTML = lb.items.length > 1
+      ? lb.items.map((_, i) => `<button class="carousel-dot${i === lb.idx ? ' active' : ''}" data-lb-dot="${i}" type="button"></button>`).join('')
+      : '';
+  }
+
+  function openLightbox(items, startIdx = 0) {
+    lb.items = items;
+    lb.idx = Math.max(0, Math.min(items.length - 1, startIdx));
+    lb.pointers.clear();
+    renderLbSlide();
+    lbEl.classList.add('open');
+  }
+
+  function closeLightbox() {
+    lbEl.classList.remove('open');
+    lb.pointers.clear();
+    resetLbZoom(false);
+  }
+
+  function stepLb(dir) {
+    if (lb.items.length <= 1) return;
+    lb.idx = (lb.idx + dir + lb.items.length) % lb.items.length;
+    renderLbSlide();
+  }
+
+  lbPrev.addEventListener('click', () => stepLb(-1));
+  lbNext.addEventListener('click', () => stepLb(1));
+  document.getElementById('lb-close').addEventListener('click', closeLightbox);
+  document.getElementById('lb-refresh').addEventListener('click', () => {
+    state.picCacheTs = Date.now();
+    renderLbSlide();
+    toast('Refreshed photo');
+  });
+  lbDots.addEventListener('click', (e) => {
+    const dot = e.target.closest('[data-lb-dot]');
+    if (!dot) return;
+    lb.idx = parseInt(dot.dataset.lbDot, 10);
+    renderLbSlide();
+  });
+
+  // Pointer gestures for Lightbox (pinch-zoom, pan, double-tap zoom, swipe left/right, swipe down to close)
+  lbStage.addEventListener('pointerdown', (e) => {
+    lbStage.setPointerCapture?.(e.pointerId);
+    lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (lb.pointers.size === 2) {
+      const [p1, p2] = Array.from(lb.pointers.values());
+      lb.gestureMode = 'pinch';
+      lb.pinchStartDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      lb.pinchStartScale = lb.scale;
+    } else if (lb.pointers.size === 1) {
+      lb.gestureMode = null;
+      lb.dragStartX = e.clientX;
+      lb.dragStartY = e.clientY;
+      lb.startTx = lb.tx;
+      lb.startTy = lb.ty;
+    }
+  });
+
+  lbStage.addEventListener('pointermove', (e) => {
+    if (!lb.pointers.has(e.pointerId)) return;
+    lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (lb.pointers.size === 2) {
+      const [p1, p2] = Array.from(lb.pointers.values());
+      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      if (lb.pinchStartDist > 0) {
+        lb.scale = Math.max(1, Math.min(4, lb.pinchStartScale * (dist / lb.pinchStartDist)));
+        if (lb.scale === 1) { lb.tx = 0; lb.ty = 0; }
+        applyLbTransform(false);
+      }
+      return;
+    }
+
+    if (lb.pointers.size === 1) {
+      const dx = e.clientX - lb.dragStartX;
+      const dy = e.clientY - lb.dragStartY;
+
+      if (lb.scale > 1.02) {
+        lb.gestureMode = 'pan';
+        const maxPanX = (lbImg.offsetWidth * (lb.scale - 1)) / 2 + 40;
+        const maxPanY = (lbImg.offsetHeight * (lb.scale - 1)) / 2 + 40;
+        lb.tx = Math.max(-maxPanX, Math.min(maxPanX, lb.startTx + dx));
+        lb.ty = Math.max(-maxPanY, Math.min(maxPanY, lb.startTy + dy));
+        applyLbTransform(false);
+      } else {
+        if (!lb.gestureMode && Math.hypot(dx, dy) > 8) {
+          lb.gestureMode = Math.abs(dx) > Math.abs(dy) ? 'swipe-x' : 'dismiss-y';
+        }
+        if (lb.gestureMode === 'swipe-x' && lb.items.length > 1) {
+          lb.tx = dx;
+          lb.ty = 0;
+          applyLbTransform(false);
+        } else if (lb.gestureMode === 'dismiss-y') {
+          lb.tx = dx * 0.25;
+          lb.ty = dy;
+          const fade = Math.max(0.35, 0.96 - Math.abs(dy) / 500);
+          lbEl.style.background = `rgba(4, 6, 10, ${fade.toFixed(2)})`;
+          applyLbTransform(false);
+        }
+      }
+    }
+  });
+
+  lbStage.addEventListener('pointerup', (e) => {
+    const moved = Math.hypot(e.clientX - lb.dragStartX, e.clientY - lb.dragStartY);
+    lb.pointers.delete(e.pointerId);
+
+    // Smoothly re-anchor when lifting one finger out of a 2-finger pinch
+    if (lb.pointers.size === 1) {
+      const [rem] = Array.from(lb.pointers.values());
+      lb.dragStartX = rem.x;
+      lb.dragStartY = rem.y;
+      lb.startTx = lb.tx;
+      lb.startTy = lb.ty;
+      lb.gestureMode = lb.scale > 1.02 ? 'pan' : null;
+      return;
+    }
+
+    if (lb.pointers.size === 0) {
+      if (lb.gestureMode === 'swipe-x' && lb.items.length > 1) {
+        if (lb.tx < -60) stepLb(1);
+        else if (lb.tx > 60) stepLb(-1);
+        else resetLbZoom(true);
+      } else if (lb.gestureMode === 'dismiss-y') {
+        if (Math.abs(lb.ty) > 100) closeLightbox();
+        else resetLbZoom(true);
+      } else if (!lb.gestureMode && moved < 10) {
+        // Double-tap to zoom, or tap backdrop to close
+        const now = performance.now();
+        if (e.target === lbImg && now - lb.lastTapTs < 300) {
+          lb.lastTapTs = 0;
+          if (lb.scale > 1.1) {
+            resetLbZoom(true);
+          } else {
+            lb.scale = 2.4;
+            const rect = lbImg.getBoundingClientRect();
+            lb.tx = (rect.left + rect.width / 2 - e.clientX) * 1.1;
+            lb.ty = (rect.top + rect.height / 2 - e.clientY) * 1.1;
+            applyLbTransform(true);
+          }
+        } else {
+          lb.lastTapTs = now;
+          if (e.target === lbStage && lb.scale <= 1.02) closeLightbox();
+        }
+      }
+      lb.gestureMode = null;
+    }
+  });
+
+  // Trackpad pinch / mouse wheel zoom inside Lightbox
+  lbStage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.14 : 0.88;
+    lb.scale = Math.max(1, Math.min(4, lb.scale * factor));
+    if (lb.scale <= 1.02) {
+      lb.scale = 1;
+      lb.tx = 0;
+      lb.ty = 0;
+    }
+    applyLbTransform(false);
+  }, { passive: false });
+
+  lbStage.addEventListener('pointercancel', (e) => {
+    lb.pointers.delete(e.pointerId);
+    if (lb.pointers.size === 0) resetLbZoom(true);
+  });
+
   // ==========================================================================
-  // 9. Live API Refresh & Exporters
+  // 10. Live Refresh, Geolocation & Compact Exports
   // ==========================================================================
   async function liveRefresh() {
-    const badge = document.getElementById('sync-badge');
-    badge.textContent = 'SYNCING...';
-    toast('Fetching live data from Fintraffic Digitraffic & Overpass...');
-    let updatedT = false, updatedS = false;
-
+    toast('Refreshing live cameras...');
+    let updatedT = false;
     try {
       const r = await fetch('https://tie.digitraffic.fi/api/weathercam/v1/stations', { headers: { 'Accept': 'application/json' } });
       if (r.ok) {
@@ -1190,44 +1678,37 @@
       }
     } catch (e) { console.warn('Digitraffic refresh failed:', e); }
 
-    try {
-      const q = `[out:json][timeout:35];(area["ISO3166-1"="FI"][admin_level=2];area["ISO3166-1"="AX"][admin_level=2];)->.fi;(node["highway"="speed_camera"](area.fi);relation["type"="enforcement"]["enforcement"~"maxspeed|red_light"](area.fi););out body;>;out skel qt;`;
-      const r = await fetch('https://overpass-api.de/api/interpreter', { method: 'POST', body: 'data=' + encodeURIComponent(q) });
-      if (r.ok) {
-        const osm = await r.json();
-        const nodes = new Map();
-        const relMap = new Map();
-        for (const el of osm.elements || []) {
-          if (el.type === 'node') nodes.set(el.id, el);
-          else if (el.type === 'relation') {
-            for (const m of el.members || []) {
-              if (m.type === 'node' && (m.role === 'device' || m.role === 'force')) {
-                if (!relMap.has(m.ref)) relMap.set(m.ref, []);
-                relMap.get(m.ref).push(el.tags || {});
-              }
-            }
-          }
-        }
-        const nextSpeed = [];
-        for (const [id, n] of nodes.entries()) {
-          const tags = n.tags || {};
-          const rts = relMap.get(id) || [];
-          const isSpeed = tags.highway === 'speed_camera' || rts.some(x => (x.enforcement || '').includes('maxspeed'));
-          const isRed = (tags.enforcement || '').includes('red_light') || rts.some(x => (x.enforcement || '').includes('red_light') || (x.enforcement || '').includes('traffic_signals'));
-          if (!isSpeed && !isRed) continue;
-          const msRaw = tags.maxspeed || (rts.find(x => x.maxspeed)?.maxspeed) || '';
-          const ms = String(msRaw).replace(/[^0-9]/g, '');
-          const dir = tags.direction || (rts.find(x => x.direction)?.direction) || '';
-          nextSpeed.push({ id, lat: +n.lat.toFixed(5), lon: +n.lon.toFixed(5), ms, dir, t: (isSpeed && isRed) ? 'speed_redlight' : (isRed ? 'redlight' : 'speed'), n: tags.name || '' });
-        }
-        if (nextSpeed.length > 100) { state.data.speed = nextSpeed; updatedS = true; }
-      }
-    } catch (e) { console.warn('Overpass refresh failed:', e); }
-
     state.picCacheTs = Date.now();
     rebuildLayers();
-    badge.textContent = updatedT || updatedS ? 'SYNCED' : 'DECK.GL LIVE';
-    toast(updatedT && updatedS ? 'Live refresh complete (Digitraffic + OSM)!' : updatedT ? 'Refreshed Digitraffic traffic cams & live photos!' : 'Refreshed live camera pictures (using embedded snapshot)');
+    toast(updatedT ? 'Updated live Fintraffic cameras' : 'Refreshed live photos');
+  }
+
+  function locateUser() {
+    if (!navigator.geolocation) {
+      toast('Geolocation not supported on this device');
+      return;
+    }
+    const btn = document.getElementById('ctrl-locate');
+    toast('Finding your location...');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        state.userLocation = {
+          lat: pos.coords.latitude,
+          lon: pos.coords.longitude,
+          acc: pos.coords.accuracy
+        };
+        btn.classList.add('active');
+        updateDeckLayers();
+        map.flyTo({
+          center: [pos.coords.longitude, pos.coords.latitude],
+          zoom: 12.2,
+          pitch: state.enable3D ? 46 : 0,
+          duration: 900
+        });
+      },
+      () => toast('Could not get your location'),
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
   }
 
   function downloadBlob(content, filename, mime) {
@@ -1245,70 +1726,78 @@
       ...state.filteredTraffic.map(c => ({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: [c.lon, c.lat] },
-        properties: { category: 'traffic_camera', id: c.id, name: c.n, road: c.r, city: c.city, presets: c.p, imageUrl: c.p?.[0] ? `https://weathercam.digitraffic.fi/${c.p[0]}.jpg` : null }
+        properties: { category: 'traffic_camera', id: c.id, name: c.n, road: c.r, city: c.city, presets: c.p }
       })),
       ...state.filteredSpeed.map(c => ({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: [c.lon, c.lat] },
-        properties: { category: c.t === 'speed_redlight' ? 'speed_redlight_camera' : 'speed_camera', osm_id: c.id, maxspeed: c.ms || null, direction: c.dir || null, city: c.city, near: c.near || null }
-      })),
-      ...state.filteredSurv.map(c => ({
-        type: 'Feature',
-        geometry: { type: 'Point', coordinates: [c.lon, c.lat] },
-        properties: { category: 'traffic_surveillance', osm_id: c.id, name: c.n, operator: c.op || null, city: c.city }
+        properties: { category: c.t, osm_id: c.id, maxspeed: c.ms || null, direction: c.dir || null, city: c.city }
       }))
     ];
-    downloadBlob(JSON.stringify({ type: 'FeatureCollection', features }, null, 2), 'finland-cameras.geojson', 'application/geo+json');
-  }
-
-  function exportCSV() {
-    const rows = [['category', 'id', 'name', 'road', 'city', 'lat', 'lon', 'maxspeed_kmh', 'direction', 'live_image_url']];
-    const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    state.filteredTraffic.forEach(c => rows.push(['traffic_camera', c.id, c.n, c.r || '', c.city || '', c.lat, c.lon, '', '', c.p?.[0] ? `https://weathercam.digitraffic.fi/${c.p[0]}.jpg` : '']));
-    state.filteredSpeed.forEach(c => rows.push([c.t, c.id, c.n || c.near || 'Speed Camera', c.r || '', c.city || '', c.lat, c.lon, c.ms || '', c.dir || '', '']));
-    state.filteredSurv.forEach(c => rows.push(['surveillance', c.id, c.n, '', c.city || '', c.lat, c.lon, '', c.dir || '', '']));
-    downloadBlob(rows.map(r => r.map(q).join(',')).join('\n'), 'finland-cameras.csv', 'text/csv;charset=utf-8');
+    downloadBlob(JSON.stringify({ type: 'FeatureCollection', features }, null, 2), 'kelikamerakartta.geojson', 'application/geo+json');
   }
 
   function exportGPX() {
     const wpts = [
-      ...state.filteredSpeed.map(c => `  <wpt lat="${c.lat}" lon="${c.lon}"><name>${esc((c.ms ? c.ms + ' km/h ' : '') + 'SpeedCam')}</name><desc>${esc(c.near || c.city || 'Finland')}</desc><type>speed_camera</type></wpt>`),
-      ...state.filteredTraffic.map(c => `  <wpt lat="${c.lat}" lon="${c.lon}"><name>${esc(c.n)}</name><desc>${esc(c.id)}</desc><type>traffic_camera</type></wpt>`)
+      ...state.filteredSpeed.map(c => `  <wpt lat="${c.lat}" lon="${c.lon}"><name>${esc((c.ms ? c.ms + ' km/h ' : '') + 'SpeedCam')}</name><type>speed_camera</type></wpt>`),
+      ...state.filteredTraffic.map(c => `  <wpt lat="${c.lat}" lon="${c.lon}"><name>${esc(c.n)}</name><type>traffic_camera</type></wpt>`)
     ].join('\n');
-    const gpx = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="FinlandCameras3D">\n${wpts}\n</gpx>`;
-    downloadBlob(gpx, 'finland-cameras.gpx', 'application/gpx+xml');
+    downloadBlob(`<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Kelikamerakartta">\n${wpts}\n</gpx>`, 'kelikamerakartta.gpx', 'application/gpx+xml');
   }
 
   // ==========================================================================
-  // 10. Map Events & UI Wiring
+  // 11. Map & Minimal UI Wiring
   // ==========================================================================
+  const compassBtn = document.getElementById('ctrl-compass');
   const compassArrow = document.getElementById('compass-arrow');
+  const searchInput = document.getElementById('search-input');
+  const searchClear = document.getElementById('search-clear');
+  const searchPanel = document.getElementById('search-panel');
+  const optionsPopover = document.getElementById('options-popover');
+  const optionsBtn = document.getElementById('btn-options');
+
+  function closeTopPanels() {
+    searchPanel.hidden = true;
+    optionsPopover.hidden = true;
+    optionsBtn.classList.remove('active');
+    optionsBtn.setAttribute('aria-expanded', 'false');
+    if (document.activeElement === searchInput) searchInput.blur();
+    scheduleOverlaySync();
+  }
 
   function syncHudFromCamera() {
     const bearing = map.getBearing();
     const pitch = map.getPitch();
     compassArrow.style.transform = `rotate(${-bearing}deg)`;
-    document.getElementById('ctrl-3d').classList.toggle('active', pitch > 8);
+    compassBtn.classList.toggle('hidden-ctrl', Math.abs(bearing) < 2);
+
+    // If user two-finger tilts into 3D on touch while 3D was off, seamlessly turn 3D on
+    if (pitch > 12 && !state.enable3D) {
+      state.enable3D = true;
+      document.getElementById('pill-3d').classList.add('active');
+      document.getElementById('pill-3d').setAttribute('aria-pressed', 'true');
+      sync3DBuildings();
+      updateDeckLayers();
+    }
   }
 
   let lastDeckZoomBucket = Math.floor(INITIAL_VIEW.zoom);
+  map.on('movestart', clearHoveredCard);
   map.on('move', () => {
     syncHudFromCamera();
     scheduleOverlaySync();
     const zb = Math.floor(map.getZoom());
-    if (state.cluster || zb !== lastDeckZoomBucket) {
+    if (zb !== lastDeckZoomBucket) {
       lastDeckZoomBucket = zb;
       updateDeckLayers();
     }
   });
   map.on('resize', scheduleOverlaySync);
-
   map.on('style.load', () => {
     sync3DBuildings();
     updateDeckLayers();
     scheduleOverlaySync();
   });
-
   map.on('load', () => {
     sync3DBuildings();
     rebuildLayers();
@@ -1316,85 +1805,97 @@
     document.getElementById('loading-banner').classList.add('hidden');
   });
 
-  // Distinguish right-click (radar scan) from right-drag (3D rotate/pitch)
-  let rightDownPos = null;
-  map.getContainer().addEventListener('mousedown', (e) => {
-    if (e.button === 2) rightDownPos = { x: e.clientX, y: e.clientY };
+  // Render embedded cameras immediately without blocking on remote map tiles
+  rebuildLayers();
+  syncHudFromCamera();
+
+  // Search bar interactions
+  let searchDebounce = null;
+  searchInput.addEventListener('focus', () => {
+    optionsPopover.hidden = true;
+    optionsBtn.classList.remove('active');
+    optionsBtn.setAttribute('aria-expanded', 'false');
+    searchPanel.hidden = false;
+    renderSearchResults();
   });
-  map.on('contextmenu', (e) => {
-    if (rightDownPos) {
-      const dx = e.originalEvent.clientX - rightDownPos.x;
-      const dy = e.originalEvent.clientY - rightDownPos.y;
-      rightDownPos = null;
-      if (Math.hypot(dx, dy) > 6) return; // user right-dragged to rotate 3D
+  searchInput.addEventListener('input', () => {
+    searchClear.classList.toggle('show', !!searchInput.value);
+    searchPanel.hidden = false;
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(() => {
+      state.search = searchInput.value;
+      rebuildLayers();
+    }, 140);
+  });
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && currentSearchMatches.length) {
+      e.preventDefault();
+      jumpToMatch(currentSearchMatches[0]);
     }
-    scanRadius(e.lngLat.lat, e.lngLat.lng, 15);
+  });
+  searchClear.addEventListener('click', () => {
+    searchInput.value = '';
+    searchClear.classList.remove('show');
+    state.search = '';
+    rebuildLayers();
+    searchInput.focus();
   });
 
-  // Toggle helpers
-  function syncLiveOverlayUI() {
-    document.getElementById('tog-live-overlay').classList.toggle('active', state.showLiveOverlay);
-    document.getElementById('ctrl-live').classList.toggle('active', state.showLiveOverlay);
-    document.getElementById('overlay-subcontrols').classList.toggle('disabled', !state.showLiveOverlay);
-    scheduleOverlaySync();
-  }
-
-  document.getElementById('tog-live-overlay').addEventListener('click', () => {
-    state.showLiveOverlay = !state.showLiveOverlay;
-    syncLiveOverlayUI();
-  });
-  document.getElementById('ctrl-live').addEventListener('click', () => {
-    state.showLiveOverlay = !state.showLiveOverlay;
-    syncLiveOverlayUI();
-    toast(state.showLiveOverlay ? 'Live camera photo overlays enabled' : 'Live camera photo overlays hidden');
-  });
-
-  document.querySelectorAll('#overlay-size-chips .chip').forEach(btn => {
+  // City Quick Jump chips inside search panel
+  document.querySelectorAll('#city-chips .chip').forEach(btn => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('#overlay-size-chips .chip').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      state.overlaySize = btn.dataset.size;
-      scheduleOverlaySync();
+      closeTopPanels();
+      map.flyTo({
+        center: [parseFloat(btn.dataset.lon), parseFloat(btn.dataset.lat)],
+        zoom: parseFloat(btn.dataset.z),
+        pitch: state.enable3D ? parseFloat(btn.dataset.pitch || '45') : 0,
+        bearing: state.enable3D ? parseFloat(btn.dataset.bearing || '0') : 0,
+        duration: 900
+      });
     });
   });
 
-  document.getElementById('btn-refresh-pics').addEventListener('click', () => {
-    state.picCacheTs = Date.now();
-    scheduleOverlaySync();
-    toast('Reloaded all live camera pictures on map');
+  // Options Popover toggle
+  optionsBtn.addEventListener('click', () => {
+    const opening = optionsPopover.hidden;
+    closeTopPanels();
+    if (opening) {
+      optionsPopover.hidden = false;
+      optionsBtn.classList.add('active');
+      optionsBtn.setAttribute('aria-expanded', 'true');
+    }
   });
 
-  function wireToggle(id, prop, extra) {
+  // Quick Filter Pills
+  function wirePill(id, prop, onToggle) {
     const el = document.getElementById(id);
     el.addEventListener('click', () => {
       state[prop] = !state[prop];
       el.classList.toggle('active', state[prop]);
-      if (extra) extra();
-      rebuildLayers();
+      el.setAttribute('aria-pressed', String(state[prop]));
+      if (onToggle) onToggle();
+      else rebuildLayers();
     });
   }
-  wireToggle('tog-traffic', 'showTraffic');
-  wireToggle('tog-speed', 'showSpeed');
-  wireToggle('tog-surv', 'showSurv');
-  wireToggle('tog-cluster', 'cluster');
-  wireToggle('tog-heat', 'heatmap');
-  wireToggle('tog-3d', 'enable3D', () => {
+  wirePill('pill-photos', 'showLiveOverlay', () => scheduleOverlaySync());
+  wirePill('pill-traffic', 'showTraffic');
+  wirePill('pill-speed', 'showSpeed');
+  wirePill('pill-3d', 'enable3D', () => {
     sync3DBuildings();
-    map.easeTo({ pitch: state.enable3D ? 46 : 0, bearing: state.enable3D ? 10 : 0, duration: 550 });
+    updateDeckLayers();
+    map.easeTo({ pitch: state.enable3D ? 46 : 0, bearing: state.enable3D ? 10 : 0, duration: 500 });
   });
 
-  // Floating 3D HUD controls
-  document.getElementById('ctrl-3d').addEventListener('click', () => {
-    const nextPitch = map.getPitch() > 8 ? 0 : 48;
-    map.easeTo({ pitch: nextPitch, duration: 500 });
+  // Options Popover Controls
+  document.querySelectorAll('#basemap-seg .seg-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#basemap-seg .seg-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      state.basemap = btn.dataset.bm;
+      map.setStyle(MAP_STYLES[state.basemap]);
+    });
   });
-  document.getElementById('ctrl-compass').addEventListener('click', () => {
-    map.easeTo({ bearing: 0, duration: 450 });
-  });
-  document.getElementById('ctrl-zoom-in').addEventListener('click', () => map.zoomIn({ duration: 300 }));
-  document.getElementById('ctrl-zoom-out').addEventListener('click', () => map.zoomOut({ duration: 300 }));
 
-  // Speed chips
   document.querySelectorAll('#speed-chips .chip').forEach(btn => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('#speed-chips .chip').forEach(b => b.classList.remove('active'));
@@ -1404,82 +1905,56 @@
     });
   });
 
-  // Region Quick Jump chips
-  document.querySelectorAll('#region-chips .chip').forEach(btn => {
-    btn.addEventListener('click', () => {
-      map.flyTo({
-        center: [parseFloat(btn.dataset.lon), parseFloat(btn.dataset.lat)],
-        zoom: parseFloat(btn.dataset.z),
-        pitch: state.enable3D ? parseFloat(btn.dataset.pitch || '45') : 0,
-        bearing: state.enable3D ? parseFloat(btn.dataset.bearing || '0') : 0,
-        duration: 950
-      });
-    });
-  });
-
-  // Basemap chips
-  document.querySelectorAll('#basemap-chips .chip').forEach(btn => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('#basemap-chips .chip').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      state.basemap = btn.dataset.bm;
-      map.setStyle(MAP_STYLES[state.basemap]);
-    });
-  });
-
-  // Search
-  const searchInput = document.getElementById('search-input');
-  const searchClear = document.getElementById('search-clear');
-  let searchDebounce = null;
-  searchInput.addEventListener('input', () => {
-    searchClear.classList.toggle('show', !!searchInput.value);
-    clearTimeout(searchDebounce);
-    searchDebounce = setTimeout(() => {
-      state.search = searchInput.value;
+  function wireOptSwitch(id, prop) {
+    const el = document.getElementById(id);
+    const toggle = () => {
+      state[prop] = !state[prop];
+      el.classList.toggle('active', state[prop]);
+      el.setAttribute('aria-checked', String(state[prop]));
       rebuildLayers();
-    }, 160);
-  });
-  searchClear.addEventListener('click', () => {
-    searchInput.value = '';
-    searchClear.classList.remove('show');
-    state.search = '';
-    rebuildLayers();
-  });
+    };
+    el.addEventListener('click', toggle);
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
+    });
+  }
+  wireOptSwitch('tog-surv', 'showSurv');
+  wireOptSwitch('tog-heat', 'heatmap');
 
-  // Sidebar / Inspector / Lightbox toggles
-  document.getElementById('toggle-sidebar').addEventListener('click', () => {
-    document.getElementById('sidebar').classList.toggle('collapsed');
-    setTimeout(scheduleOverlaySync, 260);
+  document.getElementById('btn-sync').addEventListener('click', () => {
+    closeTopPanels();
+    liveRefresh();
   });
-  document.getElementById('insp-close').addEventListener('click', () => {
-    document.getElementById('inspector').classList.remove('open');
-    state.selectedTrafficId = null;
-    updateDeckLayers();
-    setTimeout(scheduleOverlaySync, 260);
-  });
-  document.getElementById('lightbox').addEventListener('click', () => {
-    document.getElementById('lightbox').classList.remove('open');
-  });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      document.getElementById('lightbox').classList.remove('open');
-      document.getElementById('inspector').classList.remove('open');
-      state.selectedTrafficId = null;
-      updateDeckLayers();
-      scheduleOverlaySync();
-    }
-  });
-
-  document.getElementById('btn-sync').addEventListener('click', liveRefresh);
   document.getElementById('btn-scan').addEventListener('click', () => {
+    closeTopPanels();
     const c = map.getCenter();
     scanRadius(c.lat, c.lng, 15);
   });
   document.getElementById('exp-geojson').addEventListener('click', exportGeoJSON);
-  document.getElementById('exp-csv').addEventListener('click', exportCSV);
   document.getElementById('exp-gpx').addEventListener('click', exportGPX);
 
-  // Auto-refresh overlaid live camera JPEGs every 5 minutes
+  // Floating Map Controls
+  compassBtn.addEventListener('click', () => map.easeTo({ bearing: 0, duration: 420 }));
+  document.getElementById('ctrl-locate').addEventListener('click', locateUser);
+  document.getElementById('ctrl-zoom-in').addEventListener('click', () => map.zoomIn({ duration: 280 }));
+  document.getElementById('ctrl-zoom-out').addEventListener('click', () => map.zoomOut({ duration: 280 }));
+  document.getElementById('sheet-close').addEventListener('click', closeSheet);
+
+  // Keyboard shortcuts
+  document.addEventListener('keydown', (e) => {
+    if (lbEl.classList.contains('open')) {
+      if (e.key === 'Escape') closeLightbox();
+      else if (e.key === 'ArrowLeft') stepLb(-1);
+      else if (e.key === 'ArrowRight') stepLb(1);
+      return;
+    }
+    if (e.key === 'Escape') {
+      closeTopPanels();
+      closeSheet();
+    }
+  });
+
+  // Auto-refresh live camera JPEGs every 5 minutes
   setInterval(() => {
     if (state.showLiveOverlay && document.visibilityState === 'visible') {
       state.picCacheTs = Date.now();

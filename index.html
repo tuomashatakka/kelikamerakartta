@@ -2,8 +2,11 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Finland Traffic &amp; Speed Cameras 3D Map — deck.gl + Live Kelikamerat</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#0b0e14" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<title>Kelikamerakartta — Finland Live Traffic &amp; Speed Cameras</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%230b0e14' stroke='%2300e5ff' stroke-width='3'/><circle cx='16' cy='16' r='5' fill='%2300e5ff'/></svg>" />
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.1.0/dist/maplibre-gl.css" />
 <link rel="stylesheet" href="style.css" />
@@ -12,248 +15,189 @@
 
 <div id="map"></div>
 <div id="cam-overlay-layer" aria-label="Live traffic camera photo overlays"></div>
-<div id="deck-tooltip"></div>
+<div id="longpress-ring" aria-hidden="true"></div>
+<div id="deck-tooltip" aria-hidden="true"></div>
 
 <div id="loading-banner">
   <span class="loader-dot"></span>
-  <span>Initializing 3D deck.gl map...</span>
+  <span>Loading map...</span>
 </div>
 
-<aside id="sidebar">
-  <div class="sb-header">
-    <div class="sb-title-row">
-      <div class="sb-title">✦ Finland Cameras 3D</div>
-      <span class="sb-badge" id="sync-badge">DECK.GL LIVE</span>
-    </div>
-    <div class="sb-sub">deck.gl WebGL + Live Fintraffic Kelikamerat &amp; OSM Peltipoliisit</div>
+<!-- Minimal Floating Top Bar -->
+<header id="topbar">
+  <div class="search-bar">
+    <span class="search-icon" aria-hidden="true">⌕</span>
+    <input
+      id="search-input"
+      type="search"
+      inputmode="search"
+      enterkeyhint="search"
+      placeholder="Search road, city or camera..."
+      autocomplete="off"
+      autocorrect="off"
+      spellcheck="false"
+      aria-label="Search road, city or camera"
+    />
+    <button id="search-clear" class="icon-btn" type="button" aria-label="Clear search">×</button>
+    <button id="btn-options" class="icon-btn" type="button" aria-label="Map options" aria-expanded="false" aria-controls="options-popover" title="Options">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="4" y1="7" x2="20" y2="7"></line>
+        <line x1="4" y1="17" x2="20" y2="17"></line>
+        <circle cx="9" cy="7" r="2.5" fill="var(--panel-solid)"></circle>
+        <circle cx="15" cy="17" r="2.5" fill="var(--panel-solid)"></circle>
+      </svg>
+    </button>
   </div>
 
-  <div class="stats-grid">
-    <div class="stat-card cyan">
-      <div class="stat-val" id="stat-traffic">0</div>
-      <div class="stat-lbl">Traffic Cams</div>
+  <!-- 4 Clean Quick Filter Pills -->
+  <nav class="quick-pills" aria-label="Quick filters">
+    <button class="pill active green" id="pill-photos" type="button" aria-pressed="true">
+      <span class="dot green"></span>Photos
+    </button>
+    <button class="pill active cyan" id="pill-traffic" type="button" aria-pressed="true">
+      <span class="dot cyan"></span>Traffic
+    </button>
+    <button class="pill active rose" id="pill-speed" type="button" aria-pressed="true">
+      <span class="dot rose"></span>Speed
+    </button>
+    <button class="pill active cyan" id="pill-3d" type="button" aria-pressed="true">
+      3D
+    </button>
+  </nav>
+
+  <!-- Search Results & Quick City Jumps Dropdown -->
+  <div id="search-panel" class="floating-panel" hidden>
+    <div id="quick-cities">
+      <div class="panel-label">Jump to city</div>
+      <div class="chip-row" id="city-chips">
+        <button class="chip" data-lat="60.20" data-lon="24.94" data-z="11.2" data-pitch="46" data-bearing="10" type="button">Helsinki</button>
+        <button class="chip" data-lat="61.50" data-lon="23.76" data-z="11.2" data-pitch="45" data-bearing="8" type="button">Tampere</button>
+        <button class="chip" data-lat="60.45" data-lon="22.27" data-z="11.2" data-pitch="45" data-bearing="-8" type="button">Turku</button>
+        <button class="chip" data-lat="65.01" data-lon="25.47" data-z="11.0" data-pitch="45" data-bearing="5" type="button">Oulu</button>
+        <button class="chip" data-lat="62.24" data-lon="25.75" data-z="11.0" data-pitch="45" data-bearing="0" type="button">Jyväskylä</button>
+        <button class="chip" data-lat="60.98" data-lon="25.66" data-z="11.0" data-pitch="45" data-bearing="0" type="button">Lahti</button>
+        <button class="chip" data-lat="62.89" data-lon="27.68" data-z="11.0" data-pitch="45" data-bearing="0" type="button">Kuopio</button>
+        <button class="chip" data-lat="66.50" data-lon="25.73" data-z="10.2" data-pitch="45" data-bearing="0" type="button">Rovaniemi</button>
+        <button class="chip" data-lat="64.00" data-lon="25.80" data-z="5.2" data-pitch="28" data-bearing="0" type="button">All Finland</button>
+      </div>
     </div>
-    <div class="stat-card rose">
-      <div class="stat-val" id="stat-speed">0</div>
-      <div class="stat-lbl">Speed Cams</div>
-    </div>
-    <div class="stat-card violet">
-      <div class="stat-val" id="stat-feeds">0</div>
-      <div class="stat-lbl">Live Feeds</div>
+    <div id="results-wrap" hidden>
+      <div class="panel-label">
+        <span>Cameras</span>
+        <span id="match-count" class="mono-accent"></span>
+      </div>
+      <div id="results-list" class="results-list"></div>
     </div>
   </div>
 
-  <div class="sb-body">
-    <!-- Search -->
-    <div>
-      <div class="section-label">
-        <span>Search Road / City / ID</span>
-        <span id="match-count" style="font-family:var(--mono);color:var(--cyan);"></span>
-      </div>
-      <div class="search-wrap">
-        <input id="search-input" class="search-input" type="text" placeholder="e.g. VT4, Helsinki, Kehä, C01503, 80..." autocomplete="off" />
-        <button id="search-clear" class="search-clear" title="Clear">×</button>
-      </div>
-      <div id="results-list" class="results-list" style="display:none;margin-top:6px;"></div>
-    </div>
-
-    <!-- Live Picture Overlay Controls -->
-    <div>
-      <div class="section-label">
-        <span>Live Map Photo Overlays</span>
-        <span id="overlay-count" style="font-family:var(--mono);color:var(--green);">0 shown</span>
-      </div>
-      <div class="toggle-list">
-        <div class="toggle-item active green" id="tog-live-overlay">
-          <div class="toggle-left">
-            <span class="dot green"></span>
-            <div>
-              <div class="toggle-title">Overlay Live Cam Pictures</div>
-              <div class="toggle-meta">Smart non-overlapping road photos on map</div>
-            </div>
-          </div>
-          <div class="switch"></div>
-        </div>
-      </div>
-      <div class="overlay-subcontrols" id="overlay-subcontrols">
-        <div class="chip-row" id="overlay-size-chips">
-          <button class="chip overlay-chip" data-size="sm">Compact</button>
-          <button class="chip overlay-chip active" data-size="md">Medium</button>
-          <button class="chip overlay-chip" data-size="lg">Large</button>
-        </div>
-        <button class="btn mini" id="btn-refresh-pics" title="Reload all overlaid camera pictures">↻ Pics</button>
+  <!-- Minimal Options Popover -->
+  <div id="options-popover" class="floating-panel" hidden>
+    <div class="opt-section">
+      <div class="panel-label">Map style</div>
+      <div class="segmented" id="basemap-seg">
+        <button class="seg-btn active" data-bm="dark" type="button">Dark</button>
+        <button class="seg-btn" data-bm="light" type="button">Light</button>
+        <button class="seg-btn" data-bm="sat" type="button">Satellite</button>
       </div>
     </div>
 
-    <!-- Layers -->
-    <div>
-      <div class="section-label"><span>deck.gl WebGL Layers</span></div>
-      <div class="toggle-list">
-        <div class="toggle-item active" id="tog-traffic">
-          <div class="toggle-left">
-            <span class="dot cyan"></span>
-            <div>
-              <div class="toggle-title">Traffic / Weather Cams</div>
-              <div class="toggle-meta" id="meta-traffic">Fintraffic Kelikamerat 3D beacons</div>
-            </div>
-          </div>
-          <div class="switch"></div>
-        </div>
-
-        <div class="toggle-item active rose" id="tog-speed">
-          <div class="toggle-left">
-            <span class="dot rose"></span>
-            <div>
-              <div class="toggle-title">Speed Cameras (Peltipoliisit)</div>
-              <div class="toggle-meta" id="meta-speed">Fixed speed &amp; red-light</div>
-            </div>
-          </div>
-          <div class="switch"></div>
-        </div>
-
-        <div class="toggle-item active violet" id="tog-surv">
-          <div class="toggle-left">
-            <span class="dot violet"></span>
-            <div>
-              <div class="toggle-title">Traffic Surveillance</div>
-              <div class="toggle-meta" id="meta-surv">Road &amp; municipal cams</div>
-            </div>
-          </div>
-          <div class="switch"></div>
-        </div>
-
-        <div class="toggle-item active" id="tog-3d">
-          <div class="toggle-left">
-            <span class="dot cyan"></span>
-            <div>
-              <div class="toggle-title">3D Buildings &amp; Columns</div>
-              <div class="toggle-meta">Extruded 3D buildings &amp; tilted view</div>
-            </div>
-          </div>
-          <div class="switch"></div>
-        </div>
-
-        <div class="toggle-item" id="tog-cluster">
-          <div class="toggle-left">
-            <span class="dot green"></span>
-            <div>
-              <div class="toggle-title">Cluster Markers</div>
-              <div class="toggle-meta">WebGL Supercluster grouping</div>
-            </div>
-          </div>
-          <div class="switch"></div>
-        </div>
-
-        <div class="toggle-item amber" id="tog-heat">
-          <div class="toggle-left">
-            <span class="dot amber"></span>
-            <div>
-              <div class="toggle-title">Speed Cam Density Heatmap</div>
-              <div class="toggle-meta">GPU HeatmapLayer corridors</div>
-            </div>
-          </div>
-          <div class="switch"></div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Speed Limit Filter -->
-    <div>
-      <div class="section-label"><span>Speed Camera Limit (km/h)</span></div>
+    <div class="opt-section">
+      <div class="panel-label">Speed limit (km/h)</div>
       <div class="chip-row" id="speed-chips">
-        <button class="chip active" data-ms="all">All</button>
-        <button class="chip" data-ms="low">30–50</button>
-        <button class="chip" data-ms="60">60</button>
-        <button class="chip" data-ms="70">70</button>
-        <button class="chip" data-ms="80">80</button>
-        <button class="chip" data-ms="100">100</button>
-        <button class="chip" data-ms="unknown">Unknown</button>
+        <button class="chip active" data-ms="all" type="button">All</button>
+        <button class="chip" data-ms="low" type="button">≤50</button>
+        <button class="chip" data-ms="60" type="button">60</button>
+        <button class="chip" data-ms="70" type="button">70</button>
+        <button class="chip" data-ms="80" type="button">80</button>
+        <button class="chip" data-ms="100" type="button">100</button>
       </div>
     </div>
 
-    <!-- Quick Jump Regions -->
-    <div>
-      <div class="section-label"><span>Quick Jump</span></div>
-      <div class="chip-row" id="region-chips">
-        <button class="chip region" data-lat="64.0" data-lon="25.8" data-z="5.2" data-pitch="30" data-bearing="0">All Finland</button>
-        <button class="chip region" data-lat="60.20" data-lon="24.94" data-z="11.2" data-pitch="48" data-bearing="10">Helsinki</button>
-        <button class="chip region" data-lat="61.50" data-lon="23.76" data-z="11.2" data-pitch="45" data-bearing="8">Tampere</button>
-        <button class="chip region" data-lat="60.45" data-lon="22.27" data-z="11.2" data-pitch="45" data-bearing="-8">Turku</button>
-        <button class="chip region" data-lat="65.01" data-lon="25.47" data-z="11.0" data-pitch="45" data-bearing="5">Oulu</button>
-        <button class="chip region" data-lat="62.24" data-lon="25.75" data-z="11.0" data-pitch="45" data-bearing="0">Jyväskylä</button>
-        <button class="chip region" data-lat="60.98" data-lon="25.66" data-z="11.0" data-pitch="45" data-bearing="0">Lahti</button>
-        <button class="chip region" data-lat="62.89" data-lon="27.68" data-z="11.0" data-pitch="45" data-bearing="0">Kuopio</button>
-        <button class="chip region" data-lat="61.06" data-lon="28.19" data-z="11.0" data-pitch="45" data-bearing="0">Lappeenranta</button>
-        <button class="chip region" data-lat="63.10" data-lon="21.62" data-z="11.0" data-pitch="45" data-bearing="0">Vaasa</button>
-        <button class="chip region" data-lat="66.50" data-lon="25.73" data-z="10.2" data-pitch="45" data-bearing="0">Rovaniemi</button>
-        <button class="chip region" data-lat="68.30" data-lon="26.50" data-z="6.8" data-pitch="35" data-bearing="0">Lapland</button>
-        <button class="chip region" data-lat="60.15" data-lon="20.05" data-z="9.8" data-pitch="40" data-bearing="0">Åland</button>
+    <div class="opt-section">
+      <div class="opt-row" id="tog-surv" role="switch" aria-checked="false" tabindex="0">
+        <span class="opt-row-left"><span class="dot violet"></span>Surveillance cameras</span>
+        <span class="switch"></span>
+      </div>
+      <div class="opt-row" id="tog-heat" role="switch" aria-checked="false" tabindex="0">
+        <span class="opt-row-left"><span class="dot amber"></span>Speed cam heatmap</span>
+        <span class="switch"></span>
       </div>
     </div>
 
-    <!-- Basemap -->
-    <div>
-      <div class="section-label"><span>Vector Map Style</span></div>
-      <div class="chip-row" id="basemap-chips">
-        <button class="chip basemap active" data-bm="dark">Dark 3D</button>
-        <button class="chip basemap" data-bm="liberty">Liberty 3D</button>
-        <button class="chip basemap" data-bm="light">Light 3D</button>
-        <button class="chip basemap" data-bm="sat">Satellite</button>
-      </div>
+    <div class="opt-actions">
+      <button class="btn primary" id="btn-sync" type="button">↻ Refresh live</button>
+      <button class="btn" id="btn-scan" type="button">◎ Nearby 15 km</button>
     </div>
 
-    <!-- Tools & Export -->
-    <div>
-      <div class="section-label"><span>Tools &amp; Export</span></div>
-      <div class="btn-row" style="margin-bottom:6px;">
-        <button class="btn primary" id="btn-sync">↻ Live Refresh</button>
-        <button class="btn" id="btn-scan">◎ Scan Center 15km</button>
-      </div>
-      <div class="btn-row-3">
-        <button class="btn" id="exp-geojson">GeoJSON</button>
-        <button class="btn" id="exp-csv">CSV</button>
-        <button class="btn" id="exp-gpx">GPX</button>
-      </div>
+    <div class="opt-footer">
+      <span id="opt-stats"></span>
+      <span class="export-links">
+        <button class="link-btn" id="exp-geojson" type="button">GeoJSON</button>
+        <span>·</span>
+        <button class="link-btn" id="exp-gpx" type="button">GPX</button>
+      </span>
     </div>
   </div>
-</aside>
+</header>
 
-<button id="toggle-sidebar" title="Toggle Sidebar">☰</button>
-
-<!-- Floating 3D Map Controls -->
+<!-- Minimal Floating Map Controls (Bottom Right) -->
 <div id="map-controls">
-  <button class="map-ctrl-btn active" id="ctrl-live" title="Toggle Live Camera Picture Overlays">◉</button>
-  <button class="map-ctrl-btn active" id="ctrl-3d" title="Toggle 3D Perspective Pitch">3D</button>
-  <button class="map-ctrl-btn" id="ctrl-compass" title="Reset North Bearing">
+  <button class="map-ctrl-btn hidden-ctrl" id="ctrl-compass" type="button" aria-label="Reset north" title="Reset North">
     <span id="compass-arrow">▲</span>
   </button>
-  <button class="map-ctrl-btn" id="ctrl-zoom-in" title="Zoom In">+</button>
-  <button class="map-ctrl-btn" id="ctrl-zoom-out" title="Zoom Out">−</button>
+  <button class="map-ctrl-btn" id="ctrl-locate" type="button" aria-label="My location" title="My location">
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="3"></circle>
+      <path d="M12 2v3M12 19v3M2 12h3M19 12h3"></path>
+      <circle cx="12" cy="12" r="7"></circle>
+    </svg>
+  </button>
+  <div class="zoom-stack">
+    <button class="map-ctrl-btn" id="ctrl-zoom-in" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+    <button class="map-ctrl-btn" id="ctrl-zoom-out" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+  </div>
 </div>
 
-<aside id="inspector">
-  <div class="insp-header">
-    <div>
-      <div id="insp-badge" class="sb-badge" style="display:inline-block;margin-bottom:5px;">CAMERA</div>
-      <div id="insp-title" style="font-size:16px;font-weight:700;line-height:1.25;">Select a camera</div>
-      <div id="insp-sub" style="font-size:12px;color:var(--muted);margin-top:3px;"></div>
-    </div>
-    <button class="insp-close" id="insp-close" title="Close">×</button>
+<!-- Camera Sheet (Bottom Sheet on Touch/Mobile, Compact Floating Card on Desktop) -->
+<aside id="sheet" aria-label="Camera details">
+  <div class="sheet-handle-bar" id="sheet-handle">
+    <div class="sheet-pill"></div>
   </div>
-  <div class="insp-body" id="insp-body"></div>
+  <div class="sheet-header">
+    <div class="sheet-title-wrap">
+      <div id="sheet-badge" class="sheet-badge">CAMERA</div>
+      <h2 id="sheet-title" class="sheet-title">Select a camera</h2>
+      <div id="sheet-sub" class="sheet-sub"></div>
+    </div>
+    <button class="sheet-close" id="sheet-close" type="button" aria-label="Close">×</button>
+  </div>
+  <div class="sheet-body" id="sheet-body"></div>
 </aside>
 
-<div class="hint-pill">Right-drag to tilt/rotate 3D · Right-click to scan 15 km · Click any live photo to inspect</div>
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite"></div>
 
-<div id="lightbox">
-  <img id="lightbox-img" src="" alt="Full camera view" />
-  <div id="lightbox-cap"></div>
+<!-- Touch-Zoomable & Swipeable Fullscreen Lightbox -->
+<div id="lightbox" role="dialog" aria-modal="true" aria-label="Full camera view">
+  <div class="lb-topbar">
+    <span id="lb-counter" class="lb-pill"></span>
+    <div class="lb-top-actions">
+      <button class="lb-btn" id="lb-refresh" type="button" aria-label="Refresh photo" title="Refresh">↻</button>
+      <button class="lb-btn" id="lb-close" type="button" aria-label="Close" title="Close">×</button>
+    </div>
+  </div>
+  <div class="lb-stage" id="lb-stage">
+    <img id="lightbox-img" src="" alt="Full camera view" draggable="false" />
+  </div>
+  <button class="lb-nav prev" id="lb-prev" type="button" aria-label="Previous angle">‹</button>
+  <button class="lb-nav next" id="lb-next" type="button" aria-label="Next angle">›</button>
+  <div class="lb-footer">
+    <div id="lightbox-cap"></div>
+    <div class="lb-dots" id="lb-dots"></div>
+  </div>
 </div>
 
 <script src="https://unpkg.com/maplibre-gl@5.1.0/dist/maplibre-gl.js"></script>
 <script src="https://unpkg.com/deck.gl@9.1.4/dist.min.js"></script>
-<script src="https://unpkg.com/supercluster@8.0.1/dist/supercluster.min.js"></script>
 <script src="data.js"></script>
 <script src="app.js"></script>
 </body>
